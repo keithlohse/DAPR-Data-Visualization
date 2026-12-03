@@ -2,12 +2,12 @@
 title: "DAPR Data Management and Visualization Pipeline"
 subtitle: "A Parallel Guide in R and Python"
 author: "Keith R. Lohse, PhD, PStat; James Finley, PhD; Duncan T. Tulimieri, PhD; Sook-Lei Liew, PhD, OTR/L"
-date: "2026-07-22"
+date: "2026-12-02"
 ---
 
 # Introduction & Setup
 
-This guidebook is intended to teach the fundamentals of data management and data visualization using R and Python. The guide was created and is maintained by the Data Science and Analytics for Precision Rehabilitation (DAPR) Center, funded by the Eunice Kennedy Shriver National Institute of Child Health and Human Development (P50-HD118603). The original code was written by KRL in R with a rough draft in Python, Google Gemini 3.6 was then used to troubleshoot Python code and bundle all scripts as a Quarto Notebook. Accuracy of all final code was confirmed and didactic comments added by KRL. 
+This guidebook is intended to teach the fundamentals of data management and data visualization using R and Python. The guide was created and is maintained by the Data Science and Analytics for Precision Rehabilitation (DAPR) Center, funded by the Eunice Kennedy Shriver National Institute of Child Health and Human Development (P50-HD118603). The original code was written by KRL in R with a rough draft in Python, Google Gemini 3.6 and Claude Opus 5.5 were used to troubleshoot code and the bundling of all scripts as a Quarto Notebook. Accuracy of all final code was confirmed and didactic comments added by KRL. Subsequent developments and edits were done collaboratively by KRL, JF, DTT, and SLL. 
 
 The guide walks through basic steps of data management - such importing data, merging files, and calculating variables - to data visualizaton for different purposes - from basic figures for quality assurance, to static figures to publication, to interactive and animated figures. 
 

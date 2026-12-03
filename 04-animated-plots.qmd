@@ -1,11 +1,1999 @@
 ---
-title: "DAPR Data Management and Visualization Pipeline"
+title: "Animated Data Visualization"
 subtitle: "A Parallel Guide in R and Python"
+---
+
+# Introduction
+
+From what we have discussed thus far, static figures are what we typically publish, and interactive figures are great for exploring data in a digital format. **Animated figures** sit somewhere in between: they are a good way to *explain* a process that unfolds over time or over a series of steps, so in that sense they are active, but they are not interactive in the of being controlled by a user. However, if construct our animations carefully, we can emphasize key points (e.g, dwelling on a certain seen longer) and show how a complex process unfolds over time. These features make animation especially useful for teaching and for talks, where we want an audience to follow a calculation rather than just see its result.
+
+The key idea of this chapter is that **an animation is just a flip book**. There is no special "animated plot" object. Instead, we:
+
+1. make one ordinary plot,
+2. put the plotting code inside a `for` loop so that it makes one plot per frame, saving each plot as a PNG (portable network graphic) or other low-res file, and
+3. glue the PNG files together into a GIF (graphics interchange format) which - unlike PNGs - can store a series of frames with meta-data controlling the timing and looping of the animation.
+
+Because every frame is a normal plot, debugging is easy: e.g., if something looks wrong in frame 37, we can run the code for frame 37 on its own and look at it.
+
+In this module:
+
+* For `R`, we draw each frame with `ggplot2`, save it with `ggsave()`, and glue the frames together with the `gifski` package.
+* For `Python`, we draw each frame with `matplotlib`, save it with `fig.savefig()`, and glue the frames together with `Pillow` (the `PIL` package, which is installed along with `matplotlib`). Both languages read the long-format master file from Section 01 as a `.parquet` file (with the `arrow` package in R and `pandas` + `pyarrow` in Python).
+
+There are packages that that will greatly streamline this process for you (e.g., `gganimate` in R and `matplotlib.animation` in Python) and they are worth exploring once the basic ideas are clear. However, if we were to jump straight into those packages, that could hide the basic *flip-book logic* of the process at the expense of shorter code. Here, we build each frame by hand so that nothing is hidden.
+
+Our running example is how to explain **sample entropy**, a measure of how regular or irregular a time series is. Entropy is an important outcome that is regularly used in the study of balance. However, entropy is also very complicated and can be difficult for novices to grasp. So, the goal of these animations is to help our audience understand entropy before we show them the results in our data (e.g., as we might with students in a biomechanics class or attendees at a non-specialist conference). We start with two toy signals, then compute entropy for every trial of center-of-pressure (COP) data in the BDS, then animate one representative young adult and one older adult, and finally we animate how individual trials are summarized into group means.
+
+::: {.callout-note}
+## A note on the two languages
+The R and Python tabs are written to do the same thing, step by step, but three differences come up repeatedly and are worth knowing about:
+
+* **Counting from 0 vs. 1.** R numbers positions 1, 2, 3, ... while Python numbers them 0, 1, 2, .... R's "template 10" is Python's position 9.
+* **Standard deviations.** R's `sd()` divides by *N* − 1. `numpy`'s `np.std()` divides by *N* unless we write `ddof=1`. We always write `ddof=1` so the two languages agree.
+* **Random numbers.** R and Python use different random number generators, so `set.seed(2026)` in R and `np.random.default_rng(2026)` in Python produce *different* random values. Anything that depends on randomness (the irregular toy signal, the horizontal jitter of dots) will look slightly different between the tabs. Everything else should match exactly.
+
+So that the two languages do not overwrite each other's files, the Python code saves its GIFs to `output/animations_py/` and adds `_py` to the names of the tables it saves.
+:::
 
 ---
 
-# Animated Plots
+# Setup
 
-Need to work on this...
+We begin by loading packages, setting file locations, and fixing three settings for calculating sample entropy that we use throughout: 
+
+* the tolerance multiplier `r_mult`, which controls how sensitive or definition of "the same pattern" is within a signal.
+
+* the force plate's sampling rate, which can also have an effect on sample entropy as what a pattern "looks like" depends on both what the true pattern is and the rate at which it is sampled. 
+
+
+* and the size of the blocks we average over to downsample the signal (explained in more detail below, but our data were sampled at 100 Hz, which is finer resolution than desirable for these calculations).
+
+::: {.panel-tabset}
+## R (`ggplot2` & `gifski`)
+
+```{r}
+#| label: script04-r-setup
+
+###############################################################################
+#   INPUT : ./data/BDS/output/BDS_master.parquet     (made by 01_import_and_merge.R)
+#           ./data/BDS/output/BDS_trial_summary.rds  (made by 02; optional, QA flags only)
+#   OUTPUT: output/BDS_trial_entropy.rds / .csv  and the GIFs above
+################################################################################
+
+
+## 0. SETUP ------------------------------------------------------------------
+
+# install.packages(c("tidyverse", "gifski", "arrow"))   # run once if needed
+library(tidyverse)   # data wrangling (dplyr) and plotting (ggplot2)
+library(gifski)      # glues PNG files together into a GIF
+library(arrow)       # reads .parquet files
+
+# ---- File locations (edit if your folders are different) ----
+master_path  <- "./data/BDS/output/BDS_master.parquet"
+summary_path <- "./data/BDS/output/BDS_trial_summary.rds"
+output_dir   <- "output"
+anim_dir     <- file.path(output_dir, "animations")
+frames_dir   <- file.path(anim_dir, "frames_temp")   # PNG frames live here
+
+dir.create(anim_dir, recursive = TRUE, showWarnings = FALSE)
+
+# ---- Settings used throughout ----
+r_mult     <- 0.2   # tolerance r = 0.2 x the standard deviation (explained below)
+fs_raw     <- 100   # the force plate recorded 100 samples per second (100 Hz)
+block_size <- 10    # we average blocks of 10 samples -> 10 samples per second
+```
+
+## Python (`matplotlib` & `Pillow`)
+
+```{python}
+#| label: script04-py-setup
+#| jupyter_compat: true
+
+# pip install numpy pandas pyarrow matplotlib pillow scipy   # run once if needed
+import os                          # file paths and folders
+import shutil                      # deleting a folder and everything in it
+import numpy as np                 # numbers and arrays
+import pandas as pd                # data frames
+import matplotlib.pyplot as plt    # plotting (the Python cousin of ggplot2)
+from PIL import Image              # Pillow: glues PNG files together into a GIF
+from scipy import stats            # the t-distribution, for 95% CIs in Section 8
+
+# ---- File locations (edit if your folders are different) ----
+master_path  = "./data/BDS/output/BDS_master.parquet"   # pandas reads .parquet with the pyarrow package
+summary_path = "./data/BDS/output/BDS_trial_summary.csv"  # the CSV copy of the QA table (as in Section 03)
+output_dir   = "output"
+anim_dir     = os.path.join(output_dir, "animations_py")   # "_py" so the R GIFs are not overwritten
+frames_dir   = os.path.join(anim_dir, "frames_temp")       # PNG frames live here
+
+os.makedirs(anim_dir, exist_ok=True)   # exist_ok=True: no error if it already exists
+
+# ---- Settings used throughout ----
+r_mult     = 0.2   # tolerance r = 0.2 x the standard deviation (explained below)
+fs_raw     = 100   # the force plate recorded 100 samples per second (100 Hz)
+block_size = 10    # we average blocks of 10 samples -> 10 samples per second
+```
+:::
+
+---
+
+# What Is Entropy? A Toy Example
+
+In everyday language, entropy is about unpredictability. For a time series, a **regular**, repeating signal is predictable and has **low entropy**, while an **irregular**, noisy signal is hard to predict and has **high entropy**. We use **sample entropy** (SampEn), which works by cutting the signal into short overlapping pieces called **templates** and asking: *if two stretches of the signal look alike for 2 points, how often do they still look alike at the 3rd point?* The full recipe is in the comments of the R code below.
+
+Two details matter for interpretation. First, the tolerance *r* is set relative to the signal's own standard deviation, so SampEn describes how *regular* a signal is, not how *big* it is. Second, SampEn depends heavily on analysis choices (the template length *m*, the tolerance *r*, the sampling rate, and the length of the series), so values are only comparable between studies that made the same choices.
+
+To see this, we make two toy signals with the same mean and standard deviation: a sine wave (regular) and random noise (irregular).
+
+::: {.panel-tabset}
+## R
+
+```{r}
+#| label: script04-r-toy-signals
+
+###############################################################################
+## 2. THE TOY EXAMPLE: TWO SIGNALS, ONE REGULAR AND ONE IRREGULAR
+###############################################################################
+
+# ---- 2a. Make two toy signals, each 120 points long ----
+
+n_toy    <- 120
+time_toy <- 1:n_toy
+
+# A regular signal: a sine wave that repeats every 20 points.
+x_regular <- sin(2 * pi * time_toy / 20)
+
+# An irregular signal: random numbers from a normal distribution.
+# set.seed() makes the "random" numbers the same every time you run the script.
+set.seed(2026)
+x_irregular <- rnorm(n_toy)
+
+# Standardize both (subtract the mean, divide by the SD) so they have the
+# same average (0) and the same spread (SD = 1). Now the ONLY difference
+# between them is how regular they are.
+x_regular   <- (x_regular   - mean(x_regular))   / sd(x_regular)
+x_irregular <- (x_irregular - mean(x_irregular)) / sd(x_irregular)
+```
+
+## Python
+
+```{python}
+#| label: script04-py-toy-signals
+#| jupyter_compat: true
+
+
+# ---- 2a. Make two toy signals, each 120 points long ----
+
+n_toy    = 120
+time_toy = np.arange(1, n_toy + 1)   # 1, 2, ..., 120 (np.arange stops BEFORE its end value)
+
+# A regular signal: a sine wave that repeats every 20 points.
+x_regular = np.sin(2 * np.pi * time_toy / 20)
+
+# An irregular signal: random numbers from a normal distribution.
+# default_rng(2026) makes the "random" numbers the same every time you run the script.
+# (They are NOT the same numbers R makes with set.seed(2026): different generators.)
+rng = np.random.default_rng(2026)
+x_irregular = rng.normal(size=n_toy)
+
+# Standardize both (subtract the mean, divide by the SD) so they have the
+# same average (0) and the same spread (SD = 1).
+# ddof=1 makes np.std() divide by N - 1, like R's sd().
+x_regular   = (x_regular   - x_regular.mean())   / x_regular.std(ddof=1)
+x_irregular = (x_irregular - x_irregular.mean()) / x_irregular.std(ddof=1)
+```
+:::
+
+Before we calculate anything, it is worth simply looking at the two signals.
+
+::: {.panel-tabset}
+## R
+
+```{r}
+#| label: script04-r-toy-plot
+#| fig-width: 8
+#| fig-height: 5
+
+# ---- 2b. Look at the two signals ----
+
+toy_df <- bind_rows(
+  tibble(time = time_toy, value = x_regular,   signal = "Regular (sine wave)"),
+  tibble(time = time_toy, value = x_irregular, signal = "Irregular (random)")
+)
+
+ggplot(toy_df, aes(x = time, y = value)) +
+  geom_line() +
+  facet_wrap(~ signal, ncol = 1) +
+  labs(x = "Sample number", y = "Standardized signal",
+       title = "Two toy signals with the same mean and SD") +
+  theme_minimal()
+```
+
+## Python
+
+```{python}
+#| label: script04-py-toy-plot
+#| jupyter_compat: true
+
+# ---- 2b. Look at the two signals ----
+
+# Two panels, one above the other, sharing the same x-axis.
+# (ggplot's facet_wrap() puts panels in alphabetical order, so "Irregular" is on top.)
+fig, axes = plt.subplots(2, 1, figsize=(8, 5), sharex=True)
+
+axes[0].plot(time_toy, x_irregular, color="black")
+axes[0].set_title("Irregular (random)")
+
+axes[1].plot(time_toy, x_regular, color="black")
+axes[1].set_title("Regular (sine wave)")
+axes[1].set_xlabel("Sample number")
+
+for ax in axes:
+    ax.set_ylabel("Standardized signal")
+
+fig.suptitle("Two toy signals with the same mean and SD", fontweight="bold")
+fig.tight_layout()
+plt.show()
+```
+:::
+
+---
+
+# Template Matching for One Template
+
+Before animating anything, we do the template matching for a **single** template and draw it. This is the most important step of the chapter: the animation that follows is nothing more than this code, repeated once per template. It is worth pausing to focus on understanding the static components of this figure, before looking at it as an animation.
+
+In the figure, the red points are our template (with ± *r* tolerance bars), the blue points are other templates that match it for 2 points, and the triangles show the *next* point of each match: green if the match continues to the 3rd point, purple if it breaks.
+
+
+::: {.panel-tabset}
+## R
+
+```{r}
+#| label: script04-r-one-template
+#| fig-width: 8
+#| fig-height: 4
+
+# ---- 2c. Template matching for ONE template (the regular signal) ----
+#
+# Before animating, we do the matching for a SINGLE template and draw it.
+# Read this section slowly: the animation is just this, repeated 118 times.
+
+x <- x_regular                 # the signal we are working on
+N <- length(x)                 # N = 120 points
+n_templates <- N - 2           # 118 templates (each needs 2 points + a "next" point)
+r <- r_mult * sd(x)            # the tolerance (here 0.2, because SD = 1)
+
+i <- 10                        # look at template number 10: points 10 and 11
+                               # (its "next" point is point 12)
+
+# How far is EVERY template j (j = 1, 2, ..., 118) from our template?
+# We compare the 1st point, the 2nd point, and the "next" point separately.
+# abs() gives the size of a difference, ignoring its sign.
+dist_point1 <- abs(x[1:n_templates]     - x[i])       # 1st points vs. x[10]
+dist_point2 <- abs(x[2:(n_templates+1)] - x[i + 1])   # 2nd points vs. x[11]
+dist_next   <- abs(x[3:N]               - x[i + 2])   # next points vs. x[12]
+
+# match_2 is TRUE for every template whose 1st AND 2nd points are both within
+# r of ours. (& means "and".) These are the matches of length 2.
+match_2 <- (dist_point1 <= r) & (dist_point2 <= r)
+
+# A template cannot match itself, so set template i to FALSE.
+match_2[i] <- FALSE
+
+# match_3 is TRUE for matches that ALSO match on the next point.
+match_3 <- match_2 & (dist_next <= r)
+
+# sum() of TRUE/FALSE values counts the TRUEs.
+cat("Template", i, "has", sum(match_2), "matches of length 2;",
+    sum(match_3), "of them also match at length 3.\n")
+
+# ---- Now draw it. We build small data frames, one for each thing to draw. ----
+
+line_df <- tibble(time = 1:N, value = x)                 # the whole signal
+
+template_df      <- tibble(time = i:(i + 1), value = x[i:(i + 1)])  # template points
+template_next_df <- tibble(time = i + 2,     value = x[i + 2])      # template's next point
+band_df          <- tibble(time = i:(i + 2), value = x[i:(i + 2)])  # points that get +/- r bars
+
+match_idx <- which(match_2)   # which() gives the POSITIONS of the TRUEs
+match_df  <- tibble(time  = c(match_idx, match_idx + 1),
+                    value = x[c(match_idx, match_idx + 1)])
+
+continue_idx <- which(match_3)                  # matches that continue
+break_idx    <- which(match_2 & !match_3)       # matches that break (! means "not")
+continue_df  <- tibble(time = continue_idx + 2, value = x[continue_idx + 2])
+break_df     <- tibble(time = break_idx + 2,    value = x[break_idx + 2])
+
+p <- ggplot() +
+  geom_line(data = line_df, aes(x = time, y = value), color = "grey70") +
+  # +/- r tolerance bars around the template's points (red)
+  geom_errorbar(data = band_df,
+                aes(x = time, ymin = value - r, ymax = value + r),
+                color = "#D55E00", width = 1.5) +
+  # matching templates (blue dots)
+  geom_point(data = match_df, aes(x = time, y = value),
+             color = "#0072B2", size = 2.5) +
+  # next point of matches that continue to match (green triangles)
+  geom_point(data = continue_df, aes(x = time, y = value),
+             color = "#009E73", shape = 17, size = 3) +
+  # next point of matches that break (purple triangles)
+  geom_point(data = break_df, aes(x = time, y = value),
+             color = "#CC79A7", shape = 17, size = 3) +
+  # the template itself (big red dots)
+  geom_point(data = template_df, aes(x = time, y = value),
+             color = "#D55E00", size = 3.5) +
+  geom_point(data = template_next_df, aes(x = time, y = value),
+             color = "#D55E00", shape = 17, size = 3.5) +
+  coord_cartesian(ylim = c(-3, 3)) +
+  labs(title = "Regular signal: matching ONE template",
+       subtitle = "Red = template (bars show +/- r).\nBlue = matches. Green triangle = match continues.\n Purple triangle = match breaks.",
+       x = "Sample number", y = "Standardized signal") +
+  theme_minimal() +
+  theme(axis.title = element_text(face="bold", size=12),
+        axis.text = element_text(size=12),
+        strip.text = element_text(size=12)
+  )
+
+print(p)   # look at it before we make it move!
+```
+
+## Python
+
+```{python}
+#| label: script04-py-one-template
+#| jupyter_compat: true
+
+# ---- 2c. Template matching for ONE template (the regular signal) ----
+
+x = x_regular                     # the signal we are working on
+N = len(x)                        # N = 120 points
+n_templates = N - 2               # 118 templates (each needs 2 points + a "next" point)
+r = r_mult * np.std(x, ddof=1)    # the tolerance (here 0.2, because SD = 1)
+
+# Python counts positions from 0, so R's template 10 (points 10 and 11, next
+# point 12) is Python position 9 (positions 9 and 10, next position 11).
+i = 9
+
+# How far is EVERY template from our template?
+# x[a:b] means positions a, a+1, ..., b-1 (the end position is NOT included).
+dist_point1 = np.abs(x[0:n_templates]       - x[i])       # 1st points vs. ours
+dist_point2 = np.abs(x[1:(n_templates + 1)] - x[i + 1])   # 2nd points vs. ours
+dist_next   = np.abs(x[2:N]                 - x[i + 2])   # next points vs. ours
+
+# match_2 is True for every template whose 1st AND 2nd points are both within r.
+match_2 = (dist_point1 <= r) & (dist_point2 <= r)
+
+# A template cannot match itself.
+match_2[i] = False
+
+# match_3 is True for matches that ALSO match on the next point.
+match_3 = match_2 & (dist_next <= r)
+
+# .sum() of True/False values counts the Trues.
+print("Template", i + 1, "has", match_2.sum(), "matches of length 2;",
+      match_3.sum(), "of them also match at length 3.")
+
+# ---- Now draw it. ----
+# np.where(...)[0] gives the POSITIONS of the Trues (like R's which()).
+match_idx    = np.where(match_2)[0]
+continue_idx = np.where(match_3)[0]                 # matches that continue
+break_idx    = np.where(match_2 & ~match_3)[0]      # matches that break (~ means "not")
+match_pts    = np.concatenate([match_idx, match_idx + 1])   # both points of each match
+band_pts     = np.arange(i, i + 3)                  # points that get +/- r bars
+
+fig, ax = plt.subplots(figsize=(8, 4))
+ax.plot(time_toy, x, color="0.7", zorder=1)                        # the whole signal (grey)
+ax.errorbar(time_toy[band_pts], x[band_pts], yerr=r, fmt="none",   # +/- r bars (red)
+            ecolor="#D55E00", capsize=4, zorder=2)
+ax.scatter(time_toy[match_pts], x[match_pts],                      # matching templates (blue)
+           color="#0072B2", s=25, zorder=3)
+ax.scatter(time_toy[continue_idx + 2], x[continue_idx + 2],        # match continues (green)
+           color="#009E73", marker="^", s=40, zorder=3)
+ax.scatter(time_toy[break_idx + 2], x[break_idx + 2],              # match breaks (purple)
+           color="#CC79A7", marker="^", s=40, zorder=3)
+ax.scatter(time_toy[i:(i + 2)], x[i:(i + 2)],                      # the template (big red dots)
+           color="#D55E00", s=50, zorder=4)
+ax.scatter(time_toy[i + 2], x[i + 2],                              # the template's next point
+           color="#D55E00", marker="^", s=60, zorder=4)
+ax.set_ylim(-3, 3)
+ax.set_xlabel("Sample number", fontweight="bold")
+ax.set_ylabel("Standardized signal", fontweight="bold")
+ax.set_title("Red = template (bars show +/- r). Blue = matches. Green triangle = match continues.\n"
+             "Purple triangle = match breaks.", loc="left", fontsize=9)
+fig.suptitle("Regular signal: matching ONE template", fontweight="bold", x=0.02, ha="left")
+fig.tight_layout()
+plt.show()   # look at it before we make it move!
+```
+:::
+
+---
+
+# Animating the Template Matching
+
+Now we put the code from the previous step inside a `for` loop. In each pass through the loop we find the matches for one template, add them to running totals (*B* = matches of length 2, *A* = matches of length 3), draw the plot, and save it as a numbered PNG file. After the loop, we glue the PNG files together into a GIF.
+
+**Mathematically**, the formula for sample entropy is $SampEn(m, r, N)=-ln(A/B)$ That is, for a given template length (m), tolerance (r), and signal length (N), sample entropy is determined by the ratio of matches we find at length A over the number of matches we find at length B. 
+
+**Visually**, as shown in the figure below, we can slide our templates along the curve (our short template, B, is the two orange dots, our longer template, A, includes the two orange dots and the orange triangle).As we slide the templates across the signal, areas where B matches are shown as blue dots, areas where A also matches have a green triangle. When A does not match, we get a purple triangle. The more purple triangles we see, the higher entropy will be.
+
+Notice the running estimate of sample entropy in the corner of each frame. For the regular signal, most matches continue (lots of green), so *A* stays close to *B* and the entropy stays low.
+
+::: {.panel-tabset}
+## R
+
+```{r}
+#| label: script04-r-anim-regular
+
+# ---- 2d. Animate: repeat 2c for EVERY template (regular signal) ----
+#
+# Same code as 2c, now inside a for-loop. i runs from 1 to 118. In each pass
+# we find the matches for template i, ADD them to running totals (B_total
+# and A_total), draw a plot, and save it as a PNG file.
+#
+# Note: each template is compared with all the others, so each matching PAIR
+# is seen twice (once from each end). Both B_total and A_total are therefore
+# double the "pair counts" in the description in Section 1, but the ratio
+# A/B (and so the entropy) is exactly the same.
+
+x <- x_regular
+N <- length(x)
+n_templates <- N - 2
+r <- r_mult * sd(x)
+
+# Start with an empty folder for the frames, and zero in the running totals.
+unlink(frames_dir, recursive = TRUE)
+dir.create(frames_dir)
+frame_number <- 0
+B_total <- 0
+A_total <- 0
+
+for (i in 1:n_templates) {
+
+  # --- the matching (identical to 2c) ---
+  dist_point1 <- abs(x[1:n_templates]     - x[i])
+  dist_point2 <- abs(x[2:(n_templates+1)] - x[i + 1])
+  dist_next   <- abs(x[3:N]               - x[i + 2])
+  match_2 <- (dist_point1 <= r) & (dist_point2 <= r)
+  match_2[i] <- FALSE
+  match_3 <- match_2 & (dist_next <= r)
+
+  # --- add this template's counts to the running totals ---
+  B_total <- B_total + sum(match_2)
+  A_total <- A_total + sum(match_3)
+
+  # --- draw a frame for every 2nd template (and the last one) ---
+  # %% gives the remainder after division, so i %% 2 == 1 means "i is odd".
+  if (i %% 2 == 1 | i == n_templates) {
+
+    # text for the corner of the plot
+    if (A_total > 0) {
+      entropy_text <- sprintf("%.2f", -log(A_total / B_total))
+    } else {
+      entropy_text <- "undefined (A = 0)"
+    }
+    label_text <- sprintf("Template %.0f of %.0f\nMatches so far, length 2 (B): %.0f\nMatches so far, length 3 (A): %.0f\nSampEn so far = -log(A/B) = %s",
+                          i, n_templates, B_total, A_total, entropy_text)
+
+    # data frames for the plot (identical to 2c)
+    line_df          <- tibble(time = 1:N, value = x)
+    template_df      <- tibble(time = i:(i + 1), value = x[i:(i + 1)])
+    template_next_df <- tibble(time = i + 2,     value = x[i + 2])
+    band_df          <- tibble(time = i:(i + 2), value = x[i:(i + 2)])
+    match_idx    <- which(match_2)
+    match_df     <- tibble(time  = c(match_idx, match_idx + 1),
+                           value = x[c(match_idx, match_idx + 1)])
+    continue_idx <- which(match_3)
+    break_idx    <- which(match_2 & !match_3)
+    continue_df  <- tibble(time = continue_idx + 2, value = x[continue_idx + 2])
+    break_df     <- tibble(time = break_idx + 2,    value = x[break_idx + 2])
+
+    p <- ggplot() +
+      geom_line(data = line_df, aes(x = time, y = value), color = "grey70") +
+      geom_errorbar(data = band_df,
+                    aes(x = time, ymin = value - r, ymax = value + r),
+                    color = "#D55E00", width = 1.5) +
+      geom_point(data = match_df, aes(x = time, y = value),
+                 color = "#0072B2", size = 2.5) +
+      geom_point(data = continue_df, aes(x = time, y = value),
+                 color = "#009E73", shape = 17, size = 3) +
+      geom_point(data = break_df, aes(x = time, y = value),
+                 color = "#CC79A7", shape = 17, size = 3) +
+      geom_point(data = template_df, aes(x = time, y = value),
+                 color = "#D55E00", size = 3.5) +
+      geom_point(data = template_next_df, aes(x = time, y = value),
+                 color = "#D55E00", shape = 17, size = 3.5) +
+      # put the counter text in the top-left corner
+      annotate("text", x = 1, y = Inf, label = label_text,
+               hjust = 0, vjust = 1.1, size = 3.5) +
+      coord_cartesian(ylim = c(-3, 3)) +
+      labs(title = "Regular signal: sample entropy is LOW",
+           subtitle = "Orange = template (bars show +/- r).\nBlue = matches. Green triangle = match continues.\nPurple triangle = match breaks.",
+           x = "Sample number", y = "Standardized signal") +
+      theme_minimal()+
+      theme(axis.title = element_text(face="bold", size=12),
+            axis.text = element_text(size=12),
+            strip.text = element_text(size=12)
+      )
+
+    # save this frame as a PNG: frame_001.png, frame_002.png, ...
+    frame_number <- frame_number + 1
+    ggsave(file.path(frames_dir, sprintf("frame_%03d.png", frame_number)),
+           plot = p, width = 8, height = 4, dpi = 80)
+  }
+}
+
+# The entropy from the running totals after ALL templates have been checked:
+sampen_regular_loop <- -log(A_total / B_total)
+cat("Regular signal: SampEn =", round(sampen_regular_loop, 3), "\n")
+
+# Glue the PNG frames into a GIF. delay = seconds each frame is shown.
+# width and height must match the PNGs: 8 in x 80 dpi = 640, 4 in x 80 dpi = 320.
+png_files <- list.files(frames_dir, pattern = "\\.png$", full.names = TRUE)
+gifski(png_files, gif_file = file.path(anim_dir, "01_toy_regular.gif"),
+       width = 640, height = 320, delay = 0.5)
+```
+
+![](output/animations/01_toy_regular.gif)
+
+## Python
+
+```{python}
+#| label: script04-py-anim-regular
+#| jupyter_compat: true
+
+# ---- 2d. Animate: repeat 2c for EVERY template (regular signal) ----
+#
+# Same code as 2c, now inside a for-loop. i runs from 0 to 117 (118 templates).
+# As in R, each matching PAIR is counted twice, which does not change A/B.
+
+x = x_regular
+N = len(x)
+n_templates = N - 2
+r = r_mult * np.std(x, ddof=1)
+
+# Start with an empty folder for the frames, and zero in the running totals.
+shutil.rmtree(frames_dir, ignore_errors=True)   # delete the folder if it exists
+os.makedirs(frames_dir)
+frame_number = 0
+B_total = 0
+A_total = 0
+
+for i in range(n_templates):   # range(118) gives 0, 1, ..., 117
+
+    # --- the matching (identical to 2c) ---
+    dist_point1 = np.abs(x[0:n_templates]       - x[i])
+    dist_point2 = np.abs(x[1:(n_templates + 1)] - x[i + 1])
+    dist_next   = np.abs(x[2:N]                 - x[i + 2])
+    match_2 = (dist_point1 <= r) & (dist_point2 <= r)
+    match_2[i] = False
+    match_3 = match_2 & (dist_next <= r)
+
+    # --- add this template's counts to the running totals ---
+    B_total = B_total + match_2.sum()
+    A_total = A_total + match_3.sum()
+
+    # --- draw a frame for every 2nd template (and the last one) ---
+    # Python counts from 0, so "R's odd templates" are Python's EVEN positions.
+    if i % 2 == 0 or i == n_templates - 1:
+
+        # text for the corner of the plot
+        if A_total > 0:
+            entropy_text = f"{-np.log(A_total / B_total):.2f}"
+        else:
+            entropy_text = "undefined (A = 0)"
+        label_text = (f"Template {i + 1} of {n_templates}\n"
+                      f"Matches so far, length 2 (B): {B_total}\n"
+                      f"Matches so far, length 3 (A): {A_total}\n"
+                      f"SampEn so far = -log(A/B) = {entropy_text}")
+
+        # positions for the plot (identical to 2c)
+        match_idx    = np.where(match_2)[0]
+        continue_idx = np.where(match_3)[0]
+        break_idx    = np.where(match_2 & ~match_3)[0]
+        match_pts    = np.concatenate([match_idx, match_idx + 1])
+        band_pts     = np.arange(i, i + 3)
+
+        # figsize (inches) x dpi = pixels: 8 x 80 = 640 wide, 4 x 80 = 320 tall
+        fig, ax = plt.subplots(figsize=(8, 4), dpi=80)
+        ax.plot(time_toy, x, color="0.7", zorder=1)
+        ax.errorbar(time_toy[band_pts], x[band_pts], yerr=r, fmt="none",
+                    ecolor="#D55E00", capsize=4, zorder=2)
+        ax.scatter(time_toy[match_pts], x[match_pts], color="#0072B2", s=25, zorder=3)
+        ax.scatter(time_toy[continue_idx + 2], x[continue_idx + 2],
+                   color="#009E73", marker="^", s=40, zorder=3)
+        ax.scatter(time_toy[break_idx + 2], x[break_idx + 2],
+                   color="#CC79A7", marker="^", s=40, zorder=3)
+        ax.scatter(time_toy[i:(i + 2)], x[i:(i + 2)], color="#D55E00", s=50, zorder=4)
+        ax.scatter(time_toy[i + 2], x[i + 2], color="#D55E00", marker="^", s=60, zorder=4)
+        # put the counter text in the top-left corner
+        # (transform=ax.transAxes: x and y run from 0 to 1 across the panel)
+        ax.text(0.01, 0.98, label_text, transform=ax.transAxes,
+                ha="left", va="top", fontsize=9)
+        ax.set_ylim(-3, 3)
+        ax.set_xlabel("Sample number", fontweight="bold")
+        ax.set_ylabel("Standardized signal", fontweight="bold")
+        ax.set_title("Orange = template (bars show +/- r).\nBlue = matches. Green triangle = match continues.\n"
+                     "Purple triangle = match breaks.", loc="left", fontsize=9)
+        fig.suptitle("Regular signal: sample entropy is LOW", fontweight="bold", x=0.02, ha="left")
+        fig.subplots_adjust(top=0.72, bottom=0.15)
+
+        # save this frame as a PNG: frame_001.png, frame_002.png, ...
+        # (no bbox_inches="tight": every frame must be EXACTLY the same size)
+        frame_number = frame_number + 1
+        fig.savefig(os.path.join(frames_dir, f"frame_{frame_number:03d}.png"), dpi=80)
+        plt.close(fig)   # close the figure, or Python keeps all of them in memory (and may display them)
+
+# The entropy from the running totals after ALL templates have been checked:
+sampen_regular_loop = -np.log(A_total / B_total)
+print("Regular signal: SampEn =", round(sampen_regular_loop, 3))
+
+# Glue the PNG frames into a GIF.
+# sorted() puts frame_001, frame_002, ... in order. duration = milliseconds per frame.
+# loop=0 means "repeat forever".
+png_files = sorted(os.path.join(frames_dir, f) for f in os.listdir(frames_dir) if f.endswith(".png"))
+frames = [Image.open(f).convert("RGB") for f in png_files]
+frames[0].save(os.path.join(anim_dir, "01_toy_regular.gif"),
+               save_all=True, append_images=frames[1:], duration=500, loop=0)
+```
+
+![](output/animations_py/01_toy_regular.gif)
+:::
+
+The same animation for the irregular signal tells the opposite story. Matches are rarer to begin with, and most of them break at the 3rd point (lots of purple), so *A* is small relative to *B* and the entropy is high.
+
+::: {.panel-tabset}
+## R
+
+```{r}
+#| label: script04-r-anim-irregular
+
+# ---- 2e. The same animation for the IRREGULAR signal ----
+#
+# This is a copy of 2d with two changes: x <- x_irregular, and the title and
+# file names. (Copying code like this is fine when you are learning: it
+# keeps every step visible.)
+
+x <- x_irregular
+N <- length(x)
+n_templates <- N - 2
+r <- r_mult * sd(x)
+
+unlink(frames_dir, recursive = TRUE)
+dir.create(frames_dir)
+frame_number <- 0
+B_total <- 0
+A_total <- 0
+
+for (i in 1:n_templates) {
+
+  dist_point1 <- abs(x[1:n_templates]     - x[i])
+  dist_point2 <- abs(x[2:(n_templates+1)] - x[i + 1])
+  dist_next   <- abs(x[3:N]               - x[i + 2])
+  match_2 <- (dist_point1 <= r) & (dist_point2 <= r)
+  match_2[i] <- FALSE
+  match_3 <- match_2 & (dist_next <= r)
+
+  B_total <- B_total + sum(match_2)
+  A_total <- A_total + sum(match_3)
+
+  if (i %% 2 == 1 | i == n_templates) {
+
+    if (A_total > 0) {
+      entropy_text <- sprintf("%.2f", -log(A_total / B_total))
+    } else {
+      entropy_text <- "undefined (A = 0)"
+    }
+    label_text <- sprintf("Template %.0f of %.0f\nMatches so far, length 2 (B): %.0f\nMatches so far, length 3 (A): %.0f\nSampEn so far = -log(A/B) = %s",
+                          i, n_templates, B_total, A_total, entropy_text)
+
+    line_df          <- tibble(time = 1:N, value = x)
+    template_df      <- tibble(time = i:(i + 1), value = x[i:(i + 1)])
+    template_next_df <- tibble(time = i + 2,     value = x[i + 2])
+    band_df          <- tibble(time = i:(i + 2), value = x[i:(i + 2)])
+    match_idx    <- which(match_2)
+    match_df     <- tibble(time  = c(match_idx, match_idx + 1),
+                           value = x[c(match_idx, match_idx + 1)])
+    continue_idx <- which(match_3)
+    break_idx    <- which(match_2 & !match_3)
+    continue_df  <- tibble(time = continue_idx + 2, value = x[continue_idx + 2])
+    break_df     <- tibble(time = break_idx + 2,    value = x[break_idx + 2])
+
+    p <- ggplot() +
+      geom_line(data = line_df, aes(x = time, y = value), color = "grey70") +
+      geom_errorbar(data = band_df,
+                    aes(x = time, ymin = value - r, ymax = value + r),
+                    color = "#D55E00", width = 1.5) +
+      geom_point(data = match_df, aes(x = time, y = value),
+                 color = "#0072B2", size = 2.5) +
+      geom_point(data = continue_df, aes(x = time, y = value),
+                 color = "#009E73", shape = 17, size = 3) +
+      geom_point(data = break_df, aes(x = time, y = value),
+                 color = "#CC79A7", shape = 17, size = 3) +
+      geom_point(data = template_df, aes(x = time, y = value),
+                 color = "#D55E00", size = 3.5) +
+      geom_point(data = template_next_df, aes(x = time, y = value),
+                 color = "#D55E00", shape = 17, size = 3.5) +
+      annotate("text", x = 1, y = Inf, label = label_text,
+               hjust = 0, vjust = 1.1, size = 3.5) +
+      coord_cartesian(ylim = c(-3, 3)) +
+      labs(title = "Irregular signal: sample entropy is HIGH",
+           subtitle = "Orange = template (bars show +/- r).\nBlue = matches. Green triangle = match continues.\nPurple triangle = match breaks.",
+           x = "Sample number", y = "Standardized signal") +
+      theme_minimal()+
+      theme(axis.title = element_text(face="bold", size=12),
+                            axis.text = element_text(size=12),
+            strip.text = element_text(size=12)
+      )
+
+    frame_number <- frame_number + 1
+    ggsave(file.path(frames_dir, sprintf("frame_%03d.png", frame_number)),
+           plot = p, width = 8, height = 4, dpi = 80)
+  }
+}
+
+sampen_irregular_loop <- -log(A_total / B_total)
+cat("Irregular signal: SampEn =", round(sampen_irregular_loop, 3), "\n")
+
+png_files <- list.files(frames_dir, pattern = "\\.png$", full.names = TRUE)
+gifski(png_files, gif_file = file.path(anim_dir, "02_toy_irregular.gif"),
+       width = 640, height = 320, delay = 0.5)
+
+# IDEA: to see the same animation on real balance data, copy 2e and replace
+# the first line with the real series you build in Section 5, for example:
+#   x <- young_ap[301:420]     (a 12-second excerpt)
+```
+
+![](output/animations/02_toy_irregular.gif)
+
+## Python
+
+```{python}
+#| label: script04-py-anim-irregular
+#| jupyter_compat: true
+
+# ---- 2e. The same animation for the IRREGULAR signal ----
+#
+# This is a copy of 2d with two changes: x = x_irregular, and the title and
+# file names.
+
+x = x_irregular
+N = len(x)
+n_templates = N - 2
+r = r_mult * np.std(x, ddof=1)
+
+shutil.rmtree(frames_dir, ignore_errors=True)
+os.makedirs(frames_dir)
+frame_number = 0
+B_total = 0
+A_total = 0
+
+for i in range(n_templates):
+
+    dist_point1 = np.abs(x[0:n_templates]       - x[i])
+    dist_point2 = np.abs(x[1:(n_templates + 1)] - x[i + 1])
+    dist_next   = np.abs(x[2:N]                 - x[i + 2])
+    match_2 = (dist_point1 <= r) & (dist_point2 <= r)
+    match_2[i] = False
+    match_3 = match_2 & (dist_next <= r)
+
+    B_total = B_total + match_2.sum()
+    A_total = A_total + match_3.sum()
+
+    if i % 2 == 0 or i == n_templates - 1:
+
+        if A_total > 0:
+            entropy_text = f"{-np.log(A_total / B_total):.2f}"
+        else:
+            entropy_text = "undefined (A = 0)"
+        label_text = (f"Template {i + 1} of {n_templates}\n"
+                      f"Matches so far, length 2 (B): {B_total}\n"
+                      f"Matches so far, length 3 (A): {A_total}\n"
+                      f"SampEn so far = -log(A/B) = {entropy_text}")
+
+        match_idx    = np.where(match_2)[0]
+        continue_idx = np.where(match_3)[0]
+        break_idx    = np.where(match_2 & ~match_3)[0]
+        match_pts    = np.concatenate([match_idx, match_idx + 1])
+        band_pts     = np.arange(i, i + 3)
+
+        fig, ax = plt.subplots(figsize=(8, 4), dpi=80)
+        ax.plot(time_toy, x, color="0.7", zorder=1)
+        ax.errorbar(time_toy[band_pts], x[band_pts], yerr=r, fmt="none",
+                    ecolor="#D55E00", capsize=4, zorder=2)
+        ax.scatter(time_toy[match_pts], x[match_pts], color="#0072B2", s=25, zorder=3)
+        ax.scatter(time_toy[continue_idx + 2], x[continue_idx + 2],
+                   color="#009E73", marker="^", s=40, zorder=3)
+        ax.scatter(time_toy[break_idx + 2], x[break_idx + 2],
+                   color="#CC79A7", marker="^", s=40, zorder=3)
+        ax.scatter(time_toy[i:(i + 2)], x[i:(i + 2)], color="#D55E00", s=50, zorder=4)
+        ax.scatter(time_toy[i + 2], x[i + 2], color="#D55E00", marker="^", s=60, zorder=4)
+        ax.text(0.01, 0.98, label_text, transform=ax.transAxes,
+                ha="left", va="top", fontsize=9)
+        ax.set_ylim(-3, 3)
+        ax.set_xlabel("Sample number", fontweight="bold")
+        ax.set_ylabel("Standardized signal", fontweight="bold")
+        ax.set_title("Orange = template (bars show +/- r).\nBlue = matches. Green triangle = match continues.\n"
+                     "Purple triangle = match breaks.", loc="left", fontsize=9)
+        fig.suptitle("Irregular signal: sample entropy is HIGH", fontweight="bold", x=0.02, ha="left")
+        fig.subplots_adjust(top=0.72, bottom=0.15)
+
+        frame_number = frame_number + 1
+        fig.savefig(os.path.join(frames_dir, f"frame_{frame_number:03d}.png"), dpi=80)
+        plt.close(fig)
+
+sampen_irregular_loop = -np.log(A_total / B_total)
+print("Irregular signal: SampEn =", round(sampen_irregular_loop, 3))
+
+png_files = sorted(os.path.join(frames_dir, f) for f in os.listdir(frames_dir) if f.endswith(".png"))
+frames = [Image.open(f).convert("RGB") for f in png_files]
+frames[0].save(os.path.join(anim_dir, "02_toy_irregular.gif"),
+               save_all=True, append_images=frames[1:], duration=500, loop=0)
+```
+
+![](output/animations_py/02_toy_irregular.gif)
+:::
+
+---
+
+# From Animation to Function
+
+To compute entropy for nearly 2,000 real trials, we do not want to copy the loop 2,000 times. Instead, we save the calculation as a **function**. The body of the function is the same matching loop we just animated, minus the drawing. We then **check** that the function gives exactly the same answer as the animated loops, a useful habit that catches a surprising number of mistakes.
+
+::: {.panel-tabset}
+## R
+
+```{r}
+#| label: script04-r-function
+
+###############################################################################
+## 3. SAVE THE RECIPE AS A FUNCTION
+##
+##   We will need the entropy of 1,930 real trials. Instead of copying the
+##   loop 1,930 times, we save the calculation as a FUNCTION.
+##   The body is the same matching loop as above, just without the drawing.
+##   r defaults to 0.2 times the SD of x, but we can supply our own r when we
+##   need to (Section 6).
+###############################################################################
+
+sample_entropy <- function(x, r = r_mult * sd(x)) {
+  N <- length(x)
+  n_templates <- N - 2
+  B_total <- 0
+  A_total <- 0
+
+  for (i in 1:n_templates) {
+    dist_point1 <- abs(x[1:n_templates]     - x[i])
+    dist_point2 <- abs(x[2:(n_templates+1)] - x[i + 1])
+    dist_next   <- abs(x[3:N]               - x[i + 2])
+    match_2 <- (dist_point1 <= r) & (dist_point2 <= r)
+    match_2[i] <- FALSE
+    match_3 <- match_2 & (dist_next <= r)
+    B_total <- B_total + sum(match_2)
+    A_total <- A_total + sum(match_3)
+  }
+
+  if (A_total > 0) {
+    return(-log(A_total / B_total))
+  } else {
+    return(NA_real_)    # entropy is undefined when there are no length-3 matches
+  }
+}
+
+# CHECK: the function must give the same answer as our animated loops.
+# stopifnot() stops the script with an error if the statement is not TRUE.
+stopifnot(abs(sample_entropy(x_regular)   - sampen_regular_loop)   < 1e-10)
+stopifnot(abs(sample_entropy(x_irregular) - sampen_irregular_loop) < 1e-10)
+cat("Check passed: the function matches the animation loops.\n")
+```
+
+## Python
+
+```{python}
+#| label: script04-py-function
+#| jupyter_compat: true
+
+# In Python, a default value cannot refer to another argument (x), so we use
+# r=None as a placeholder and fill it in inside the function.
+def sample_entropy(x, r=None):
+    if r is None:
+        r = r_mult * np.std(x, ddof=1)
+    N = len(x)
+    n_templates = N - 2
+    B_total = 0
+    A_total = 0
+
+    for i in range(n_templates):
+        dist_point1 = np.abs(x[0:n_templates]       - x[i])
+        dist_point2 = np.abs(x[1:(n_templates + 1)] - x[i + 1])
+        dist_next   = np.abs(x[2:N]                 - x[i + 2])
+        match_2 = (dist_point1 <= r) & (dist_point2 <= r)
+        match_2[i] = False
+        match_3 = match_2 & (dist_next <= r)
+        B_total = B_total + match_2.sum()
+        A_total = A_total + match_3.sum()
+
+    if A_total > 0:
+        return -np.log(A_total / B_total)
+    else:
+        return np.nan    # entropy is undefined when there are no length-3 matches
+
+# CHECK: the function must give the same answer as our animated loops.
+# assert stops the script with an error if the statement is not True.
+assert abs(sample_entropy(x_regular)   - sampen_regular_loop)   < 1e-10
+assert abs(sample_entropy(x_irregular) - sampen_irregular_loop) < 1e-10
+print("Check passed: the function matches the animation loops.")
+```
+:::
+
+---
+
+# Sample Entropy for Every Trial
+
+Now we move to the real data. We load the long-format master file from Section 01 (one row per sample), split it into one data frame per trial, and loop over the trials. Inside the loop, we first **downsample** each signal from 100 Hz to 10 Hz by averaging blocks of 10 samples, and then compute sample entropy for the anterior-posterior (AP) and medio-lateral (ML) directions.
+
+The downsampling step is an analysis decision, not a technicality. Posture changes much more slowly than the force plate samples, so at 100 Hz neighboring samples are nearly identical and almost every template "matches." Sample entropy computed on the raw signal is therefore tiny and mostly reflects the sampling rate. Whatever choice you make, it needs to be reported.
+
+::: {.panel-tabset}
+## R
+
+```{r}
+#| label: script04-r-load
+
+###############################################################################
+## 4. LOAD THE REAL DATA AND COMPUTE ENTROPY FOR EVERY TRIAL
+###############################################################################
+
+# ---- 4a. Load the master file (keep only the columns we need) ----
+master <- read_parquet(master_path) %>%
+  select(Trial, Subject, Vision, Surface, Age, AgeGroup, Gender,
+         Time, COPx, COPy)
+
+cat("Loaded", nrow(master), "rows,", n_distinct(master$Trial), "trials.\n")
+
+# ---- 4b. One row of descriptive info per trial ----
+trial_info <- master %>%
+  distinct(Trial, Subject, Vision, Surface, Age, AgeGroup, Gender)
+
+# ---- 4c. Split the data into a list with one data frame per trial ----
+# trials_split[["BDS00001"]] is the data frame for trial BDS00001.
+trials_split <- split(master[, c("Time", "COPx", "COPy")], master$Trial)
+trial_ids    <- names(trials_split)
+```
+
+## Python
+
+```{python}
+#| label: script04-py-load
+#| jupyter_compat: true
+
+# ---- 4a. Load the master file (keep only the columns we need) ----
+# columns= reads only the columns we need, which saves memory on a big file
+master = pd.read_parquet(master_path,
+                         columns=["Trial", "Subject", "Vision", "Surface", "Age",
+                                  "AgeGroup", "Gender", "Time", "COPx", "COPy"])
+master["Trial"] = master["Trial"].astype(str)   # plain text IDs, e.g. "BDS00001"
+
+print("Loaded", len(master), "rows,", master["Trial"].nunique(), "trials.")
+
+# ---- 4b. One row of descriptive info per trial ----
+trial_info = master[["Trial", "Subject", "Vision", "Surface",
+                     "Age", "AgeGroup", "Gender"]].drop_duplicates()
+
+# ---- 4c. Split the data into a dictionary with one data frame per trial ----
+# trials_split["BDS00001"] is the data frame for trial BDS00001.
+# groupby() sorts the trial IDs, just like R's split().
+trials_split = {}
+for trial_id, one_group in master.groupby("Trial"):
+    trials_split[trial_id] = one_group[["Time", "COPx", "COPy"]]
+trial_ids = list(trials_split.keys())
+```
+:::
+
+This loop takes a minute or two for the full data set.
+
+::: {.panel-tabset}
+## R
+
+```{r}
+#| label: script04-r-entropy-loop
+
+# ---- 4d. Loop over trials: average to 10 Hz, then compute entropy ----
+# Two empty vectors will hold the results, one number per trial.
+entropy_ap <- numeric(length(trial_ids))
+entropy_ml <- numeric(length(trial_ids))
+
+cat("Computing sample entropy for", length(trial_ids),
+    "trials (this takes a minute or two)...\n")
+
+for (k in seq_along(trial_ids)) {
+
+  one_trial <- trials_split[[trial_ids[k]]]        # data for trial number k
+  one_trial <- one_trial[order(one_trial$Time), ]  # make sure rows are in time order
+
+  # Average every block of 10 samples (100 Hz -> 10 Hz).
+  # matrix(..., nrow = 10) puts each block of 10 samples in its own column,
+  # and colMeans() then averages each column.
+  n_keep <- floor(nrow(one_trial) / block_size) * block_size
+  ap_10hz <- colMeans(matrix(one_trial$COPx[1:n_keep], nrow = block_size))
+  ml_10hz <- colMeans(matrix(one_trial$COPy[1:n_keep], nrow = block_size))
+
+  # Sample entropy of the AP and ML signals
+  entropy_ap[k] <- sample_entropy(ap_10hz)
+  entropy_ml[k] <- sample_entropy(ml_10hz)
+
+  # Print a progress message every 200 trials
+  if (k %% 200 == 0) cat("  finished", k, "of", length(trial_ids), "trials\n")
+}
+```
+
+## Python
+
+```{python}
+#| label: script04-py-entropy-loop
+#| jupyter_compat: true
+
+# ---- 4d. Loop over trials: average to 10 Hz, then compute entropy ----
+# Two empty arrays will hold the results, one number per trial.
+entropy_ap = np.zeros(len(trial_ids))
+entropy_ml = np.zeros(len(trial_ids))
+
+print("Computing sample entropy for", len(trial_ids),
+      "trials (this takes a minute or two)...")
+
+# enumerate() gives a counter (k = 0, 1, 2, ...) along with each trial ID
+for k, trial_id in enumerate(trial_ids):
+
+    one_trial = trials_split[trial_id].sort_values("Time")   # make sure rows are in time order
+
+    # Average every block of 10 samples (100 Hz -> 10 Hz).
+    # reshape(-1, 10) puts each block of 10 samples in its own ROW
+    # (R's matrix() used columns), and mean(axis=1) averages each row.
+    n_keep  = (len(one_trial) // block_size) * block_size   # // is whole-number division
+    ap_10hz = one_trial["COPx"].to_numpy()[:n_keep].reshape(-1, block_size).mean(axis=1)
+    ml_10hz = one_trial["COPy"].to_numpy()[:n_keep].reshape(-1, block_size).mean(axis=1)
+
+    # Sample entropy of the AP and ML signals
+    entropy_ap[k] = sample_entropy(ap_10hz)
+    entropy_ml[k] = sample_entropy(ml_10hz)
+
+    # Print a progress message every 200 trials
+    if (k + 1) % 200 == 0:
+        print("  finished", k + 1, "of", len(trial_ids), "trials")
+```
+:::
+
+Finally, we collect the results into a table, check one trial against an independent calculation, carry the QA flags from Section 01 forward (flagged trials are kept, not dropped), and save the table.
+
+::: {.panel-tabset}
+## R
+
+```{r}
+#| label: script04-r-entropy-table
+
+# ---- 4e. Put the results in a table and add the descriptive info ----
+trial_entropy <- tibble(Trial = trial_ids,
+                        SampEn_AP = entropy_ap,
+                        SampEn_ML = entropy_ml) %>%
+  left_join(trial_info, by = "Trial") %>%
+  mutate(AgeGroup = factor(AgeGroup, levels = c("Young", "Old")))
+
+# ---- 4f. A sanity check against an independent calculation ----
+# A separate Python version of this same calculation gave about 0.603 (AP)
+# and 0.332 (ML) for trial BDS00001. If yours differ, check your settings.
+check_row <- trial_entropy %>% filter(Trial == "BDS00001")
+if (nrow(check_row) == 1) {
+  if (abs(check_row$SampEn_AP - 0.603) > 0.005 |
+      abs(check_row$SampEn_ML - 0.332) > 0.005) {
+    warning("BDS00001 gave AP = ", round(check_row$SampEn_AP, 3),
+            " and ML = ", round(check_row$SampEn_ML, 3),
+            "; expected about 0.603 and 0.332.")
+  } else {
+    cat("Sanity check passed for trial BDS00001.\n")
+  }
+}
+
+# ---- 4g. Carry the QA flags from script 02 forward (flagged trials are kept) ----
+if (file.exists(summary_path)) {
+  qa_table <- readRDS(summary_path)
+  if ("flag_any" %in% names(qa_table)) {
+    trial_entropy <- left_join(trial_entropy,
+                               select(qa_table, Trial, flag_any),
+                               by = "Trial")
+  }
+}
+
+# ---- 4h. How many trials have an undefined entropy? Then save the table. ----
+cat(sum(is.na(trial_entropy$SampEn_AP) | is.na(trial_entropy$SampEn_ML)),
+    "trials have an undefined entropy value.\n")
+
+saveRDS(trial_entropy, file.path(output_dir, "BDS_trial_entropy.rds"))
+write_csv(trial_entropy, file.path(output_dir, "BDS_trial_entropy.csv"))
+```
+
+## Python
+
+```{python}
+#| label: script04-py-entropy-table
+#| jupyter_compat: true
+
+import warnings
+
+# ---- 4e. Put the results in a table and add the descriptive info ----
+trial_entropy = pd.DataFrame({"Trial": trial_ids,
+                              "SampEn_AP": entropy_ap,
+                              "SampEn_ML": entropy_ml})
+trial_entropy = trial_entropy.merge(trial_info, on="Trial", how="left")
+trial_entropy["AgeGroup"] = pd.Categorical(trial_entropy["AgeGroup"],
+                                           categories=["Young", "Old"])
+
+# ---- 4f. A sanity check against an independent calculation ----
+# Trial BDS00001 should give about 0.603 (AP) and 0.332 (ML).
+check_row = trial_entropy[trial_entropy["Trial"] == "BDS00001"]
+if len(check_row) == 1:
+    check_ap = check_row["SampEn_AP"].iloc[0]
+    check_ml = check_row["SampEn_ML"].iloc[0]
+    if abs(check_ap - 0.603) > 0.005 or abs(check_ml - 0.332) > 0.005:
+        warnings.warn(f"BDS00001 gave AP = {check_ap:.3f} and ML = {check_ml:.3f}; "
+                      "expected about 0.603 and 0.332.")
+    else:
+        print("Sanity check passed for trial BDS00001.")
+
+# ---- 4g. Carry the QA flags from script 02 forward (flagged trials are kept) ----
+if os.path.exists(summary_path):
+    qa_table = pd.read_csv(summary_path)
+    if "flag_any" in qa_table.columns:
+        qa_table["Trial"] = qa_table["Trial"].astype(str)
+        trial_entropy = trial_entropy.merge(qa_table[["Trial", "flag_any"]],
+                                            on="Trial", how="left")
+
+# ---- 4h. How many trials have an undefined entropy? Then save the table. ----
+n_undefined = (trial_entropy["SampEn_AP"].isna() | trial_entropy["SampEn_ML"].isna()).sum()
+print(n_undefined, "trials have an undefined entropy value.")
+
+trial_entropy.to_csv(os.path.join(output_dir, "BDS_trial_entropy_py.csv"), index=False)
+```
+:::
+
+---
+
+# Choosing Representative Participants
+
+Animations of individual participants are persuasive, which is exactly why we should be careful about *which* participants we show. Rather than hunting for the most dramatic young and older adult, we choose, within each age group, the subject whose average AP entropy (in the Open-eyes / Firm-surface condition) is closest to the group **median**. Writing the selection rule into the code makes it transparent and reproducible.
+
+::: {.panel-tabset}
+## R
+
+```{r}
+#| label: script04-r-choose
+
+###############################################################################
+## 5. CHOOSE A TYPICAL YOUNG ADULT AND A TYPICAL OLDER ADULT
+##
+##   To avoid cherry-picking dramatic examples, we pick, within each age
+##   group, the subject whose average AP entropy (over their 3 trials in the
+##   Open-eyes / Firm-surface condition) is closest to the group MEDIAN.
+##   Then we use that subject's first trial in that condition.
+###############################################################################
+
+# ---- 5a. Each subject's mean AP entropy in the Open / Firm condition ----
+subject_means <- trial_entropy %>%
+  filter(Vision == "Open", Surface == "Firm") %>%
+  group_by(Subject, AgeGroup) %>%
+  summarise(mean_AP = mean(SampEn_AP, na.rm = TRUE),
+            n_trials = n(), .groups = "drop") %>%
+  filter(n_trials == 3)          # keep only subjects with all 3 trials
+
+# ---- 5b. Young adult: the subject closest to the median ----
+young_means   <- subject_means %>% filter(AgeGroup == "Young")
+young_median  <- median(young_means$mean_AP)
+young_subject <- young_means$Subject[which.min(abs(young_means$mean_AP - young_median))]
+
+# ---- 5c. Older adult: the subject closest to the median ----
+old_means   <- subject_means %>% filter(AgeGroup == "Old")
+old_median  <- median(old_means$mean_AP)
+old_subject <- old_means$Subject[which.min(abs(old_means$mean_AP - old_median))]
+
+# ---- 5d. Each chosen subject's first Open / Firm trial ----
+young_row <- trial_entropy %>%
+  filter(Subject == young_subject, Vision == "Open", Surface == "Firm") %>%
+  arrange(Trial) %>%
+  slice(1)
+
+old_row <- trial_entropy %>%
+  filter(Subject == old_subject, Vision == "Open", Surface == "Firm") %>%
+  arrange(Trial) %>%
+  slice(1)
+
+young_trial_id <- young_row$Trial
+old_trial_id   <- old_row$Trial
+
+# To use specific trials instead, remove the # on the next two lines and
+# edit the trial IDs. (Then re-run from here, and re-run the two rows above
+# for the matching titles.)
+# young_trial_id <- "BDS00001"
+# old_trial_id   <- "BDS00601"
+
+cat("Young example: trial", young_trial_id, "(Subject", young_subject,
+    ", age", round(young_row$Age), ")\n")
+cat("Older example: trial", old_trial_id, "(Subject", old_subject,
+    ", age", round(old_row$Age), ")\n")
+```
+
+## Python
+
+```{python}
+#| label: script04-py-choose
+#| jupyter_compat: true
+
+# ---- 5a. Each subject's mean AP entropy in the Open / Firm condition ----
+open_firm = trial_entropy[(trial_entropy["Vision"] == "Open") &
+                          (trial_entropy["Surface"] == "Firm")]
+subject_means = (open_firm
+                 .groupby(["Subject", "AgeGroup"], observed=True)
+                 .agg(mean_AP=("SampEn_AP", "mean"),      # mean() skips missing values
+                      n_trials=("SampEn_AP", "size"))     # size counts all rows
+                 .reset_index())
+subject_means = subject_means[subject_means["n_trials"] == 3]   # keep subjects with all 3 trials
+
+# ---- 5b. Young adult: the subject closest to the median ----
+young_means   = subject_means[subject_means["AgeGroup"] == "Young"]
+young_median  = young_means["mean_AP"].median()
+young_subject = young_means["Subject"].iloc[np.argmin(np.abs(young_means["mean_AP"].to_numpy() - young_median))]
+
+# ---- 5c. Older adult: the subject closest to the median ----
+old_means   = subject_means[subject_means["AgeGroup"] == "Old"]
+old_median  = old_means["mean_AP"].median()
+old_subject = old_means["Subject"].iloc[np.argmin(np.abs(old_means["mean_AP"].to_numpy() - old_median))]
+
+# ---- 5d. Each chosen subject's first Open / Firm trial ----
+young_row = open_firm[open_firm["Subject"] == young_subject].sort_values("Trial").iloc[0]
+old_row   = open_firm[open_firm["Subject"] == old_subject].sort_values("Trial").iloc[0]
+
+young_trial_id = young_row["Trial"]
+old_trial_id   = old_row["Trial"]
+
+print("Young example: trial", young_trial_id, "(Subject", int(young_subject),
+      ", age", round(young_row["Age"]), ")")
+print("Older example: trial", old_trial_id, "(Subject", int(old_subject),
+      ", age", round(old_row["Age"]), ")")
+```
+:::
+
+---
+
+# Animating Real Sway Data
+
+Next we animate the AP sway signal for each chosen participant. Each frame shows the first *t* seconds of the trial (top panel) along with the sample entropy of everything recorded so far (bottom panel). Two design choices are worth pointing out:
+
+* The running entropy only starts after 10 seconds, because very short series give unstable estimates. Watching the estimate wobble early and then settle is itself a useful lesson about series length.
+* The tolerance *r* is held fixed at 0.2 × the SD of the *whole* trial, so the running value ends exactly at the full-trial entropy.
+
+We first prepare the data for *both* participants, so that the young and older animations can share the same y-axis limits. Without shared axes, a viewer comparing the two GIFs could easily be misled (Rule 7 in [Best Practices for Scientific Figures](05-figure-best-practices.qmd)).
+
+::: {.panel-tabset}
+## R
+
+```{r}
+#| label: script04-r-running-prep
+
+###############################################################################
+##   The tolerance r is held FIXED at 0.2 x the SD of the WHOLE trial, so the
+##   running value ends exactly at the full-trial entropy.
+##
+##   (To animate the ML direction instead, use COPy in place of COPx below.)
+###############################################################################
+
+# ---- 6a. Get the young adult's data and average it to 10 Hz ----
+young <- trials_split[[young_trial_id]]
+young <- young[order(young$Time), ]
+
+n_keep     <- floor(nrow(young) / block_size) * block_size
+young_time <- colMeans(matrix(young$Time[1:n_keep], nrow = block_size))
+young_ap   <- colMeans(matrix(young$COPx[1:n_keep], nrow = block_size))
+
+# Center the signal on 0 (subtract its mean). This does not change entropy.
+young_ap <- young_ap - mean(young_ap)
+
+# ---- 6b. Running entropy: recompute it every second from 10 s onward ----
+r_young    <- r_mult * sd(young_ap)               # fixed r from the whole trial
+end_points <- seq(100, length(young_ap), by = 10) # 100 samples = 10 s, then every 1 s
+running_young <- numeric(length(end_points))
+
+for (k in seq_along(end_points)) {
+  # entropy of the first end_points[k] samples
+  running_young[k] <- sample_entropy(young_ap[1:end_points[k]], r = r_young)
+}
+
+running_young_df <- tibble(time  = end_points / 10,   # samples -> seconds
+                           value = running_young)
+
+# ---- 6c. The same for the older adult (Section 7 needs it for shared axes) ----
+old <- trials_split[[old_trial_id]]
+old <- old[order(old$Time), ]
+
+n_keep   <- floor(nrow(old) / block_size) * block_size
+old_time <- colMeans(matrix(old$Time[1:n_keep], nrow = block_size))
+old_ap   <- colMeans(matrix(old$COPx[1:n_keep], nrow = block_size))
+old_ap   <- old_ap - mean(old_ap)
+
+r_old      <- r_mult * sd(old_ap)
+end_points <- seq(100, length(old_ap), by = 10)
+running_old <- numeric(length(end_points))
+
+for (k in seq_along(end_points)) {
+  running_old[k] <- sample_entropy(old_ap[1:end_points[k]], r = r_old)
+}
+
+running_old_df <- tibble(time  = end_points / 10,
+                         value = running_old)
+
+# ---- 6d. Shared y-axis limits, so the young and older plots are comparable ----
+# We draw an invisible "blank" layer containing the limits we want.
+panel_levels <- c("COP position, AP (cm)", "Running sample entropy")
+
+signal_min <- min(c(young_ap, old_ap))
+signal_max <- max(c(young_ap, old_ap))
+entropy_max <- 1.1 * max(c(running_young, running_old), na.rm = TRUE)
+
+limits_df <- tibble(
+  panel = factor(c(panel_levels[1], panel_levels[1],
+                   panel_levels[2], panel_levels[2]), levels = panel_levels),
+  time  = 0,
+  value = c(signal_min, signal_max, 0, entropy_max)
+)
+```
+
+## Python
+
+```{python}
+#| label: script04-py-running-prep
+#| jupyter_compat: true
+
+# ---- 6a. Get the young adult's data and average it to 10 Hz ----
+young = trials_split[young_trial_id].sort_values("Time")
+
+n_keep     = (len(young) // block_size) * block_size
+young_time = young["Time"].to_numpy()[:n_keep].reshape(-1, block_size).mean(axis=1)
+young_ap   = young["COPx"].to_numpy()[:n_keep].reshape(-1, block_size).mean(axis=1)
+
+# Center the signal on 0 (subtract its mean). This does not change entropy.
+young_ap = young_ap - young_ap.mean()
+
+# ---- 6b. Running entropy: recompute it every second from 10 s onward ----
+r_young    = r_mult * np.std(young_ap, ddof=1)          # fixed r from the whole trial
+end_points = np.arange(100, len(young_ap) + 1, 10)      # 100 samples = 10 s, then every 1 s
+running_young = np.zeros(len(end_points))
+
+for k, end in enumerate(end_points):
+    # entropy of the first `end` samples
+    running_young[k] = sample_entropy(young_ap[:end], r=r_young)
+
+running_young_df = pd.DataFrame({"time": end_points / 10,    # samples -> seconds
+                                 "value": running_young})
+
+# ---- 6c. The same for the older adult (Section 7 needs it for shared axes) ----
+old = trials_split[old_trial_id].sort_values("Time")
+
+n_keep   = (len(old) // block_size) * block_size
+old_time = old["Time"].to_numpy()[:n_keep].reshape(-1, block_size).mean(axis=1)
+old_ap   = old["COPx"].to_numpy()[:n_keep].reshape(-1, block_size).mean(axis=1)
+old_ap   = old_ap - old_ap.mean()
+
+r_old      = r_mult * np.std(old_ap, ddof=1)
+end_points = np.arange(100, len(old_ap) + 1, 10)
+running_old = np.zeros(len(end_points))
+
+for k, end in enumerate(end_points):
+    running_old[k] = sample_entropy(old_ap[:end], r=r_old)
+
+running_old_df = pd.DataFrame({"time": end_points / 10,
+                               "value": running_old})
+
+# ---- 6d. Shared y-axis limits, so the young and older plots are comparable ----
+# In matplotlib we can set each panel's limits directly with set_ylim(), so we
+# do not need ggplot's invisible "blank layer" trick. We add 5% padding, like ggplot.
+signal_min  = min(young_ap.min(), old_ap.min())
+signal_max  = max(young_ap.max(), old_ap.max())
+signal_pad  = 0.05 * (signal_max - signal_min)
+entropy_max = 1.1 * np.nanmax(np.concatenate([running_young, running_old]))
+```
+:::
+
+::: {.panel-tabset}
+## R
+
+```{r}
+#| label: script04-r-anim-young
+
+# ---- 6e. The frame loop for the young adult ----
+unlink(frames_dir, recursive = TRUE)
+dir.create(frames_dir)
+frame_number <- 0
+
+time_stops <- seq(2, 60, by = 2)    # one frame every 2 seconds of the trial
+
+for (t_now in time_stops) {
+
+  # the signal up to t_now seconds
+  signal_so_far <- tibble(time  = young_time[young_time <= t_now],
+                          value = young_ap[young_time <= t_now],
+                          panel = panel_levels[1])
+
+  # the running entropy values computed up to t_now seconds
+  entropy_so_far <- running_young_df %>%
+    filter(time <= t_now) %>%
+    mutate(panel = panel_levels[2])
+
+  # stack them into one table, and make panel a factor so the order is fixed
+  plot_df <- bind_rows(signal_so_far, entropy_so_far)
+  plot_df$panel <- factor(plot_df$panel, levels = panel_levels)
+
+  # text for the subtitle
+  if (nrow(entropy_so_far) > 0) {
+    subtitle_text <- sprintf("Time = %.0f s.   Sample entropy so far = %.2f",
+                             t_now, tail(entropy_so_far$value, 1))
+  } else {
+    subtitle_text <- sprintf("Time = %.0f s.   (Entropy needs at least 10 s of data)",
+                             t_now)
+  }
+
+  p <- ggplot(plot_df, aes(x = time, y = value)) +
+    geom_blank(data = limits_df) +                 # sets the shared y-axis limits
+    geom_line(color = "#0072B2", linewidth = 0.6) +
+    facet_grid(panel ~ ., scales = "free_y") +     # one panel on top of the other
+    scale_x_continuous(limits = c(0, 60)) +
+    labs(title = sprintf("Young adult (Subject %d, age %.0f, trial %s)",
+                         young_subject, young_row$Age, young_trial_id),
+         subtitle = subtitle_text,
+         x = "Time (s)", y = NULL) +
+    theme_minimal()+
+    theme(axis.title = element_text(face="bold", size=12),
+                  axis.text = element_text(size=12),
+                  strip.text = element_text(size=12)
+            )
+    
+  frame_number <- frame_number + 1
+  ggsave(file.path(frames_dir, sprintf("frame_%03d.png", frame_number)),
+         plot = p, width = 8, height = 5, dpi = 80)
+}
+
+png_files <- list.files(frames_dir, pattern = "\\.png$", full.names = TRUE)
+gifski(png_files, gif_file = file.path(anim_dir, "03_young_adult_cop.gif"),
+       width = 640, height = 400, delay = 0.3)
+```
+
+![](output/animations/03_young_adult_cop.gif)
+
+## Python
+
+```{python}
+#| label: script04-py-anim-young
+#| jupyter_compat: true
+
+# ---- 6e. The frame loop for the young adult ----
+shutil.rmtree(frames_dir, ignore_errors=True)
+os.makedirs(frames_dir)
+frame_number = 0
+
+time_stops = np.arange(2, 61, 2)    # one frame every 2 seconds of the trial
+
+for t_now in time_stops:
+
+    # the signal up to t_now seconds (True/False for each sample)
+    keep = young_time <= t_now
+
+    # the running entropy values computed up to t_now seconds
+    entropy_so_far = running_young_df[running_young_df["time"] <= t_now]
+
+    # text for the subtitle
+    if len(entropy_so_far) > 0:
+        subtitle_text = (f"Time = {t_now:.0f} s.   Sample entropy so far = "
+                         f"{entropy_so_far['value'].iloc[-1]:.2f}")
+    else:
+        subtitle_text = f"Time = {t_now:.0f} s.   (Entropy needs at least 10 s of data)"
+
+    # two panels, one on top of the other, sharing the time axis: 640 x 400 pixels
+    fig, axes = plt.subplots(2, 1, figsize=(8, 5), dpi=80, sharex=True)
+
+    axes[0].plot(young_time[keep], young_ap[keep], color="#0072B2", linewidth=1)
+    axes[0].set_ylim(signal_min - signal_pad, signal_max + signal_pad)   # shared limits
+    axes[0].set_ylabel("COP position,\nAP (cm)", fontweight="bold")
+    axes[0].set_title(subtitle_text, loc="left", fontsize=10)
+
+    axes[1].plot(entropy_so_far["time"], entropy_so_far["value"], color="#0072B2", linewidth=1)
+    axes[1].set_ylim(0, entropy_max)
+    axes[1].set_ylabel("Running sample\nentropy", fontweight="bold")
+    axes[1].set_xlim(0, 60)
+    axes[1].set_xlabel("Time (s)", fontweight="bold")
+
+    fig.suptitle(f"Young adult (Subject {int(young_subject)}, age {young_row['Age']:.0f}, "
+                 f"trial {young_trial_id})", fontweight="bold", x=0.02, ha="left")
+    fig.subplots_adjust(top=0.86, left=0.14)
+
+    frame_number = frame_number + 1
+    fig.savefig(os.path.join(frames_dir, f"frame_{frame_number:03d}.png"), dpi=80)
+    plt.close(fig)
+
+png_files = sorted(os.path.join(frames_dir, f) for f in os.listdir(frames_dir) if f.endswith(".png"))
+frames = [Image.open(f).convert("RGB") for f in png_files]
+frames[0].save(os.path.join(anim_dir, "03_young_adult_cop.gif"),
+               save_all=True, append_images=frames[1:], duration=300, loop=0)
+```
+
+![](output/animations_py/03_young_adult_cop.gif)
+:::
+
+The older adult's animation uses exactly the same code, with the older adult's data and the same y-axis limits.
+
+::: {.panel-tabset}
+## R
+
+```{r}
+#| label: script04-r-anim-old
+
+###############################################################################
+## 7. ANIMATION: AN OLDER ADULT'S COP WITH RUNNING ENTROPY
+##
+##   Same as 6e, using the older adult's data and the same y-axis limits.
+###############################################################################
+
+unlink(frames_dir, recursive = TRUE)
+dir.create(frames_dir)
+frame_number <- 0
+
+for (t_now in time_stops) {
+
+  signal_so_far <- tibble(time  = old_time[old_time <= t_now],
+                          value = old_ap[old_time <= t_now],
+                          panel = panel_levels[1])
+
+  entropy_so_far <- running_old_df %>%
+    filter(time <= t_now) %>%
+    mutate(panel = panel_levels[2])
+
+  plot_df <- bind_rows(signal_so_far, entropy_so_far)
+  plot_df$panel <- factor(plot_df$panel, levels = panel_levels)
+
+  if (nrow(entropy_so_far) > 0) {
+    subtitle_text <- sprintf("Time = %.0f s.   Sample entropy so far = %.2f",
+                             t_now, tail(entropy_so_far$value, 1))
+  } else {
+    subtitle_text <- sprintf("Time = %.0f s.   (Entropy needs at least 10 s of data)",
+                             t_now)
+  }
+
+  p <- ggplot(plot_df, aes(x = time, y = value)) +
+    geom_blank(data = limits_df) +
+    geom_line(color = "#D55E00", linewidth = 0.6) +
+    facet_grid(panel ~ ., scales = "free_y") +
+    scale_x_continuous(limits = c(0, 60)) +
+    labs(title = sprintf("Older adult (Subject %d, age %.0f, trial %s)",
+                         old_subject, old_row$Age, old_trial_id),
+         subtitle = subtitle_text,
+         x = "Time (s)", y = NULL) +
+    theme_minimal()+
+    theme(axis.title = element_text(face="bold", size=12),
+          axis.text = element_text(size=12),
+          strip.text = element_text(size=12)
+    )                         
+    
+
+  frame_number <- frame_number + 1
+  ggsave(file.path(frames_dir, sprintf("frame_%03d.png", frame_number)),
+         plot = p, width = 8, height = 5, dpi = 80)
+}
+
+png_files <- list.files(frames_dir, pattern = "\\.png$", full.names = TRUE)
+gifski(png_files, gif_file = file.path(anim_dir, "04_older_adult_cop.gif"),
+       width = 640, height = 400, delay = 0.3)
+```
+
+![](output/animations/04_older_adult_cop.gif)
+
+## Python
+
+```{python}
+#| label: script04-py-anim-old
+#| jupyter_compat: true
+
+shutil.rmtree(frames_dir, ignore_errors=True)
+os.makedirs(frames_dir)
+frame_number = 0
+
+for t_now in time_stops:
+
+    keep = old_time <= t_now
+    entropy_so_far = running_old_df[running_old_df["time"] <= t_now]
+
+    if len(entropy_so_far) > 0:
+        subtitle_text = (f"Time = {t_now:.0f} s.   Sample entropy so far = "
+                         f"{entropy_so_far['value'].iloc[-1]:.2f}")
+    else:
+        subtitle_text = f"Time = {t_now:.0f} s.   (Entropy needs at least 10 s of data)"
+
+    fig, axes = plt.subplots(2, 1, figsize=(8, 5), dpi=80, sharex=True)
+
+    axes[0].plot(old_time[keep], old_ap[keep], color="#D55E00", linewidth=1)
+    axes[0].set_ylim(signal_min - signal_pad, signal_max + signal_pad)
+    axes[0].set_ylabel("COP position,\nAP (cm)", fontweight="bold")
+    axes[0].set_title(subtitle_text, loc="left", fontsize=10)
+
+    axes[1].plot(entropy_so_far["time"], entropy_so_far["value"], color="#D55E00", linewidth=1)
+    axes[1].set_ylim(0, entropy_max)
+    axes[1].set_ylabel("Running sample\nentropy", fontweight="bold")
+    axes[1].set_xlim(0, 60)
+    axes[1].set_xlabel("Time (s)", fontweight="bold")
+
+    fig.suptitle(f"Older adult (Subject {int(old_subject)}, age {old_row['Age']:.0f}, "
+                 f"trial {old_trial_id})", fontweight="bold", x=0.02, ha="left")
+    fig.subplots_adjust(top=0.86, left=0.14)
+
+    frame_number = frame_number + 1
+    fig.savefig(os.path.join(frames_dir, f"frame_{frame_number:03d}.png"), dpi=80)
+    plt.close(fig)
+
+png_files = sorted(os.path.join(frames_dir, f) for f in os.listdir(frames_dir) if f.endswith(".png"))
+frames = [Image.open(f).convert("RGB") for f in png_files]
+frames[0].save(os.path.join(anim_dir, "04_older_adult_cop.gif"),
+               save_all=True, append_images=frames[1:], duration=300, loop=0)
+```
+
+![](output/animations_py/04_older_adult_cop.gif)
+:::
+
+---
+
+# Animating the Path from Trials to Group Means
+
+Our last animation moves from individual examples to the means of the sample. This animation is not really about entropy per se, but it is helpful for showing how flexible animation can be and it doubles as a lesson about **nested data**. Every dot starts as a single trial - 3 per participant. In the first shift, each trial moves towards the mean of that participant's three trials in that condition (the three trials from one person are not independent observations). In the second shift, each participant mean moves into the group mean, and the final frame shows the 95% confidence interval computed from the *participant* means, not from the individual trials.
+
+As before, there is no animation package doing the work. We compute where each dot should be at each step and draw one ordinary plot per step. A single number, `progress`, controls the whole animation: 0 means every dot is at its trial value, 1 means every dot is at its subject mean, and 2 means every dot is at its group mean.
+
+Hopefully this helps to show how animation can be used beyond time series (or other forms of sequential data) and shows just how different the spread in person level data can be (individual points) relative to the variance we expect in sample means (the confidence intervals). Often, when people see narrow confidence intervals they assume that means "clean" homogenous underlying data, but it might just mean you have a really big sample size!
+
+::: {.panel-tabset}
+## R
+
+```{r}
+#| label: script04-r-group-prep
+
+###############################################################################
+## 8. ANIMATION: FROM EVERY TRIAL TO THE GROUP MEANS
+##
+##   Now we move from single examples to the whole sample. The animation has
+##   two moves:
+##     Move 1: every trial (one dot) glides to the mean of its subject's 3
+##             trials in that condition. (Trials are nested within subjects:
+##             the 3 trials from one person are NOT independent.)
+##     Move 2: every subject mean glides to the group mean. At the end we
+##             show the 95% confidence interval of the group mean, computed
+##             from the subject means.
+##   Panels are the four Vision x Surface conditions.
+##
+##   There is no animation package here either: we compute where each dot
+##   should be at each step and make one plot per step.
+###############################################################################
+
+# ---- 8a. Choose the direction to animate ----
+# To animate the ML direction instead, change SampEn_AP to SampEn_ML on the
+# next line and "AP" to "ML" in direction_label.
+plot_data <- trial_entropy %>% mutate(value = SampEn_AP)
+direction_label <- "AP"
+
+# ---- 8b. Prepare the dots ----
+plot_data <- plot_data %>% filter(!is.na(value))
+
+set.seed(1)    # so the jitter is the same every time
+plot_data <- plot_data %>%
+  mutate(x_center = as.numeric(AgeGroup),                   # Young = 1, Old = 2
+         x_jitter = x_center + runif(n(), -0.3, 0.3))       # spread dots sideways
+
+# Each subject's mean across their trials in the same condition
+plot_data <- plot_data %>%
+  group_by(Subject, Vision, Surface) %>%
+  mutate(subject_mean = mean(value)) %>%
+  ungroup()
+
+# ---- 8c. Group means and 95% CIs (computed from the SUBJECT means) ----
+group_stats <- plot_data %>%
+  distinct(Subject, Vision, Surface, AgeGroup, subject_mean) %>%
+  group_by(AgeGroup, Vision, Surface) %>%
+  summarise(n_subjects = n(),
+            group_mean = mean(subject_mean),
+            sd_subjects = sd(subject_mean),
+            .groups = "drop") %>%
+  mutate(ci_half_width = qt(0.975, n_subjects - 1) * sd_subjects / sqrt(n_subjects),
+         ci_low  = group_mean - ci_half_width,
+         ci_high = group_mean + ci_half_width,
+         x_center = as.numeric(AgeGroup))
+
+print(group_stats %>% select(AgeGroup, Vision, Surface, n_subjects, group_mean))
+write_csv(group_stats, file.path(output_dir, "BDS_group_means_AP.csv"))
+
+# Add each dot's group mean to the dot table
+plot_data <- left_join(plot_data,
+                       select(group_stats, AgeGroup, Vision, Surface, group_mean),
+                       by = c("AgeGroup", "Vision", "Surface"))
+
+# ---- 8d. The "progress" values that drive the animation ----
+# progress = 0   : every dot at its own trial value
+# progress = 1   : every dot at its subject's mean
+# progress = 2   : every dot at its group mean
+# rep(a, n) repeats a n times (pauses); seq() makes the gliding steps.
+progress <- c(rep(0, 12),
+              seq(0, 1, length.out = 12)[-1],   # [-1] drops the first value (a repeat)
+              rep(1, 12),
+              seq(1, 2, length.out = 12)[-1],
+              rep(2, 24))
+```
+
+## Python
+
+```{python}
+#| label: script04-py-group-prep
+#| jupyter_compat: true
+
+# ---- 8a. Choose the direction to animate ----
+# To animate the ML direction instead, change SampEn_AP to SampEn_ML on the
+# next line and "AP" to "ML" in direction_label.
+plot_data = trial_entropy.copy()
+plot_data["value"] = plot_data["SampEn_AP"]
+direction_label = "AP"
+
+# ---- 8b. Prepare the dots ----
+plot_data = plot_data[plot_data["value"].notna()].copy()
+
+rng = np.random.default_rng(1)    # so the jitter is the same every time
+plot_data["x_center"] = plot_data["AgeGroup"].cat.codes + 1                  # Young = 1, Old = 2
+plot_data["x_jitter"] = plot_data["x_center"] + rng.uniform(-0.3, 0.3, size=len(plot_data))
+
+# Each subject's mean across their trials in the same condition
+# (transform("mean") puts the group's mean back on every row of the group)
+plot_data["subject_mean"] = (plot_data
+                             .groupby(["Subject", "Vision", "Surface"], observed=True)["value"]
+                             .transform("mean"))
+
+# ---- 8c. Group means and 95% CIs (computed from the SUBJECT means) ----
+subject_level = plot_data[["Subject", "Vision", "Surface", "AgeGroup", "subject_mean"]].drop_duplicates()
+group_stats = (subject_level
+               .groupby(["AgeGroup", "Vision", "Surface"], observed=True)
+               .agg(n_subjects=("subject_mean", "size"),
+                    group_mean=("subject_mean", "mean"),
+                    sd_subjects=("subject_mean", "std"))   # pandas std() divides by N - 1, like R
+               .reset_index())
+group_stats["ci_half_width"] = (stats.t.ppf(0.975, group_stats["n_subjects"] - 1) *
+                                group_stats["sd_subjects"] / np.sqrt(group_stats["n_subjects"]))
+group_stats["ci_low"]   = group_stats["group_mean"] - group_stats["ci_half_width"]
+group_stats["ci_high"]  = group_stats["group_mean"] + group_stats["ci_half_width"]
+group_stats["x_center"] = group_stats["AgeGroup"].cat.codes + 1
+
+print(group_stats[["AgeGroup", "Vision", "Surface", "n_subjects", "group_mean"]])
+group_stats.to_csv(os.path.join(output_dir, "BDS_group_means_AP_py.csv"), index=False)
+
+# Add each dot's group mean to the dot table
+plot_data = plot_data.merge(group_stats[["AgeGroup", "Vision", "Surface", "group_mean"]],
+                            on=["AgeGroup", "Vision", "Surface"], how="left")
+
+# ---- 8d. The "progress" values that drive the animation ----
+# progress = 0   : every dot at its own trial value
+# progress = 1   : every dot at its subject's mean
+# progress = 2   : every dot at its group mean
+# np.repeat(a, n) repeats a n times (pauses); np.linspace() makes the gliding steps.
+progress = np.concatenate([np.repeat(0.0, 12),
+                           np.linspace(0, 1, 12)[1:],   # [1:] drops the first value (a repeat)
+                           np.repeat(1.0, 12),
+                           np.linspace(1, 2, 12)[1:],
+                           np.repeat(2.0, 24)])
+```
+:::
+
+::: {.panel-tabset}
+## R
+
+```{r}
+#| label: script04-r-anim-group
+
+# ---- 8e. The frame loop ----
+unlink(frames_dir, recursive = TRUE)
+dir.create(frames_dir)
+frame_number <- 0
+
+for (p_now in progress) {
+
+  if (p_now <= 1) {
+    # Move 1: slide from the trial value toward the subject mean
+    frame_data <- plot_data %>%
+      mutate(x_now = x_jitter,
+             y_now = value + p_now * (subject_mean - value))
+  } else {
+    # Move 2: slide from the subject mean toward the group mean
+    q <- p_now - 1     # q goes from 0 to 1 during Move 2
+    frame_data <- plot_data %>%
+      mutate(x_now = x_jitter + q * (x_center - x_jitter),
+             y_now = subject_mean + q * (group_mean - subject_mean))
+  }
+
+  # Title for this stage
+  if (p_now == 0) {
+    title_text <- "Every dot is one trial"
+  } else if (p_now <= 1) {
+    title_text <- "Each trial moves to the mean of its subject's 3 trials"
+  } else if (p_now < 2) {
+    title_text <- "Each subject mean moves to the group mean"
+  } else {
+    title_text <- "Group mean of the subject means, with 95% CI"
+  }
+
+  # Only show the confidence interval bars at the very end
+  if (p_now == 2) {
+    ci_data <- group_stats
+  } else {
+    ci_data <- group_stats[0, ]    # [0, ] = zero rows: nothing is drawn
+  }
+
+  p <- ggplot(frame_data, aes(x = x_now, y = y_now, color = AgeGroup)) +
+    geom_point(alpha = 0.35, size = 1) +
+    geom_errorbar(data = ci_data,
+                  aes(x = x_center, ymin = ci_low, ymax = ci_high,
+                      color = AgeGroup),
+                  inherit.aes = FALSE, width = 0.25, linewidth = 1) +
+    facet_grid(Surface ~ Vision, labeller = label_both) +
+    scale_x_continuous(breaks = 1:2, labels = c("Young", "Old"),
+                       limits = c(0.5, 2.5)) +
+    scale_y_continuous(limits = range(plot_data$value)) +
+    scale_color_manual(values = c(Young = "#0072B2", Old = "#D55E00"),
+                       guide = "none") +
+    labs(title = title_text,
+         subtitle = paste0("Sample entropy of COP, ", direction_label,
+                           " direction (m = 2, r = 0.2 SD, 10 Hz)"),
+         x = NULL, y = "Sample entropy") +
+    theme_minimal() + 
+    theme(axis.title = element_text(face="bold", size=12),
+          axis.text = element_text(size=12),
+          strip.text = element_text(size=12)
+    )
+
+  frame_number <- frame_number + 1
+  ggsave(file.path(frames_dir, sprintf("frame_%03d.png", frame_number)),
+         plot = p, width = 8, height = 6.5, dpi = 80)
+}
+
+png_files <- list.files(frames_dir, pattern = "\\.png$", full.names = TRUE)
+gifski(png_files, gif_file = file.path(anim_dir, "05_group_entropy_AP.gif"),
+       width = 640, height = 520, delay = 0.12)
+```
+
+![](output/animations/05_group_entropy_AP.gif)
+
+## Python
+
+```{python}
+#| label: script04-py-anim-group
+#| jupyter_compat: true
+
+# ---- 8e. The frame loop ----
+shutil.rmtree(frames_dir, ignore_errors=True)
+os.makedirs(frames_dir)
+frame_number = 0
+
+# Panels: rows = Surface, columns = Vision (alphabetical order, as in ggplot)
+surface_levels = ["Firm", "Foam"]
+vision_levels  = ["Closed", "Open"]
+group_colors   = {"Young": "#0072B2", "Old": "#D55E00"}
+y_limits       = (plot_data["value"].min(), plot_data["value"].max())
+
+for p_now in progress:
+
+    if p_now <= 1:
+        # Move 1: slide from the trial value toward the subject mean
+        x_now = plot_data["x_jitter"]
+        y_now = plot_data["value"] + p_now * (plot_data["subject_mean"] - plot_data["value"])
+    else:
+        # Move 2: slide from the subject mean toward the group mean
+        q = p_now - 1     # q goes from 0 to 1 during Move 2
+        x_now = plot_data["x_jitter"] + q * (plot_data["x_center"] - plot_data["x_jitter"])
+        y_now = plot_data["subject_mean"] + q * (plot_data["group_mean"] - plot_data["subject_mean"])
+
+    # Title for this stage
+    if p_now == 0:
+        title_text = "Every dot is one trial"
+    elif p_now <= 1:
+        title_text = "Each trial moves to the mean of its subject's 3 trials"
+    elif p_now < 2:
+        title_text = "Each subject mean moves to the group mean"
+    else:
+        title_text = "Group mean of the subject means, with 95% CI"
+
+    # 2 x 2 panels: 640 x 520 pixels
+    fig, axes = plt.subplots(2, 2, figsize=(8, 6.5), dpi=80, sharex=True, sharey=True)
+
+    for row, surface in enumerate(surface_levels):
+        for col, vision in enumerate(vision_levels):
+            ax = axes[row, col]
+
+            # dots, one age group at a time so each gets its own color
+            for age_group, color in group_colors.items():
+                in_panel = ((plot_data["Surface"] == surface) &
+                            (plot_data["Vision"] == vision) &
+                            (plot_data["AgeGroup"] == age_group))
+                ax.scatter(x_now[in_panel], y_now[in_panel], color=color, alpha=0.35, s=8)
+
+                # Only show the confidence interval bars at the very end
+                if p_now == 2:
+                    ci = group_stats[(group_stats["Surface"] == surface) &
+                                     (group_stats["Vision"] == vision) &
+                                     (group_stats["AgeGroup"] == age_group)]
+                    ax.errorbar(ci["x_center"], ci["group_mean"],
+                                yerr=[ci["group_mean"] - ci["ci_low"], ci["ci_high"] - ci["group_mean"]],
+                                fmt="none", ecolor=color, capsize=8, linewidth=2)
+
+            ax.set_title(f"Surface: {surface}  |  Vision: {vision}", fontsize=10)
+            ax.set_xlim(0.5, 2.5)
+            ax.set_ylim(y_limits)
+            ax.set_xticks([1, 2])
+            ax.set_xticklabels(["Young", "Old"])
+
+    axes[0, 0].set_ylabel("Sample entropy", fontweight="bold")
+    axes[1, 0].set_ylabel("Sample entropy", fontweight="bold")
+    fig.suptitle(f"{title_text}\nSample entropy of COP, {direction_label} direction "
+                 "(m = 2, r = 0.2 SD, 10 Hz)", fontsize=11, x=0.02, ha="left")
+    fig.subplots_adjust(top=0.86)
+
+    frame_number = frame_number + 1
+    fig.savefig(os.path.join(frames_dir, f"frame_{frame_number:03d}.png"), dpi=80)
+    plt.close(fig)
+
+png_files = sorted(os.path.join(frames_dir, f) for f in os.listdir(frames_dir) if f.endswith(".png"))
+frames = [Image.open(f).convert("RGB") for f in png_files]
+frames[0].save(os.path.join(anim_dir, "05_group_entropy_AP.gif"),
+               save_all=True, append_images=frames[1:], duration=120, loop=0)
+```
+
+![](output/animations_py/05_group_entropy_AP.gif)
+:::
+
+---
+
+# Clean Up
+
+The PNG frames were only ever a means to an end, so we delete the temporary folder once all the GIFs are made.
+
+::: {.panel-tabset}
+## R
+
+```{r}
+#| label: script04-r-cleanup
+
+## 9. CLEAN UP ---------------------------------------------------------------
+
+unlink(frames_dir, recursive = TRUE)    # delete the temporary PNG frames
+
+cat("\nDone. GIFs are in:", anim_dir, "\n")
+cat("Trial-level entropy table:", file.path(output_dir, "BDS_trial_entropy.rds"), "\n")
+```
+
+## Python
+
+```{python}
+#| label: script04-py-cleanup
+#| jupyter_compat: true
+
+shutil.rmtree(frames_dir, ignore_errors=True)    # delete the temporary PNG frames
+
+print("Done. GIFs are in:", anim_dir)
+print("Trial-level entropy table:", os.path.join(output_dir, "BDS_trial_entropy_py.csv"))
+```
+:::
+
+---
+
+# A Few Words on Animated Figures
+
+Animations are powerful, but they have real costs, and the principles from [Best Practices for Scientific Figures](05-figure-best-practices.qmd) still apply:
+
+* **Animations cannot be printed.** A journal article needs a static figure (for example, the first and last frames side by side). Treat the GIF as a supplement for talks, teaching, or online materials.
+* **Viewers cannot control the pace.** Give important frames longer pauses (as we did with the repeated `progress` values in the last animation), and keep text on screen long enough to read.
+* **Keep the axes fixed.** If the axis limits change from frame to frame, the viewer sees motion that is not in the data. We fixed the limits in every animation in this chapter.
+* **Mind the file size.** GIF size grows with the number of frames and pixels. We saved frames at 80 DPI and drew a frame for every second template, not every template, to keep the files small enough for slides and web pages.
 
 

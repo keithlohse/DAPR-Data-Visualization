@@ -5,11 +5,13 @@ subtitle: "A Parallel Guide in R and Python"
 
 # Introduction
 
-While static graphics are ideal for publication, **interactive visualizations** are essential for data exploration and quality assurance (QA). Interactive tooltips allow researchers to inspect individual outliers, verify data flags, and examine subject metadata without cluttering the plot canvas.
+While static graphics are ideal for publication, **interactive visualizations** are valuable for data exploration and quality assurance (QA). Interactive tooltips allow researchers to inspect individual outliers, verify data flags, and examine subject metadata without cluttering the plot canvas.
 
 In this module, we demonstrate how to build interactive figures:
 * **In R**, we use `ggiraph`, which extends `ggplot2` syntax by converting standard geoms into interactive HTML elements.
 * **In Python**, we use `plotly` (`plotly.express` and `plotly.graph_objects`), which creates web-ready JavaScript widgets from `pandas` DataFrames.
+
+Tooltips are useful for quality assurance purposes, but they are only one kind of interactivity. In the last two examples we move into **three dimensions**, where the reader can rotate, zoom, and toggle layers on and off. In general, 3D figures are a poor choice for printed graphics see [Section 5](https://keithlohse.github.io/DAPR-Data-Visualization/05-figure-best-practices.html), but in a digital format 3D graphics can be really valuable for both teaching and research. For these 3D figures we will use `plotly` in *both* languages (the R package `plotly` and the Python package `plotly` share the same JavaScript engine), so the two tabs produce nearly identical widgets. We will show one example of visualizing a multivariable regression using our balance example from the BDS dataset, and then in our final example we will use some publicly available bone models from [OpenSim](https://github.com/opensim-org/opensim-models) to show the power of allowing people to visualize and interact with objects that are fundamentally three dimensional. 
 
 ---
 
@@ -164,7 +166,7 @@ n_conditions = len(cond_order)
 fig1.data = tuple(list(fig1.data[n_conditions:]) + list(fig1.data[:n_conditions]))
 
 # 4. Format Custom Hover Tooltip & Layout
-fig1.update_traces(
+fig1 = fig1.update_traces(
     selector=dict(mode="markers"),
     marker=dict(size=8, opacity=0.8),
     hovertemplate=(
@@ -175,7 +177,7 @@ fig1.update_traces(
     )
 )
 
-fig1.update_layout(
+fig1 = fig1.update_layout(
     template="plotly_white",
     legend=dict(orientation="h", y=-0.2, x=0.5, xanchor="center"),
     height=500
@@ -295,17 +297,18 @@ fig2 = px.scatter(
     title="<b>QA: Force Plate Calibration & Unweighting Verification</b><br><sup>Dashed line represents theoretical gravity (Fz = Mass * 9.81). Hover points to inspect anomalies.</sup>"
 )
 
-# 3. Add Gravity Reference Lines (Assigned to _ so reticulate ignores it)
+# 3. Add Gravity Reference Lines
+#    (re-assign to fig2 so reticulate does not print the figure after every step)
 for col_idx in [1, 2]:
-    _ = fig2.add_shape(
+    fig2 = fig2.add_shape(
         type="line",
         x0=35, y0=35 * 9.81, x1=110, y1=110 * 9.81,
         line=dict(color="gray", dash="dash"),
         row=1, col=col_idx
     )
 
-# 4. Format Hover Tooltip & Styling (Assigned to _ so reticulate ignores it)
-_ = fig2.update_traces(
+# 4. Format Hover Tooltip & Styling
+fig2 = fig2.update_traces(
     marker=dict(size=8, opacity=0.7),
     hovertemplate=(
         "<b>Subject:</b> %{customdata[0]} (%{customdata[1]}, %{customdata[2]})<br>"
@@ -319,7 +322,7 @@ _ = fig2.update_traces(
     )
 )
 
-_ = fig2.update_layout(
+fig2 = fig2.update_layout(
     template="plotly_white",
     legend=dict(orientation="h", y=-0.2, x=0.5, xanchor="center"),
     height=500
@@ -328,4 +331,364 @@ _ = fig2.update_layout(
 # Render single figure
 fig2
 ```
+:::
+---
+
+# Interactive 3D: A Scatterplot with Model Surfaces
+
+A 3D scatterplot printed on paper is usually a poor figure: i.e., depth becomes ambiguous and points hide behind one another. Once the reader can **rotate** the plot, though, 3D becomes a useful way to show how *two* continuous predictors relate to one outcome at the same time. We probably would not use a plot like this for research purposes, but I can be very useful **in the classroom**, for instance, teaching students about multivariable regression and the notion of a "response surface". 
+
+Here we use the subject-level averages from the first example, keeping only the most challenging condition (**Foam:Closed**) so that each subject contributes one point. We plot **Age** and **Body Mass** against **Total Path Length** and overlay the predictions of two linear models:
+
+* an **additive model** (`PathLength ~ Age + Weight`), whose predictions form a flat plane, and
+* an **interaction model** (`PathLength ~ Age * Weight`), whose predictions form a *twisted* plane, because the slope for Age changes depending on Weight. *Note that in these data, there is not much of an `Age x Weight` interaction, so the two surfaces are very similar. If this interaction was stronger, the difference between the additive and interaction models would be more pronounced (with the additive model being a rigid plane and the interactive model being a curved surface).*
+
+
+Here are a few things to try as you look over the 3D scatter:
+
+1. **Click and drag** to rotate. **Scroll** to zoom. **Hover** over a point to see that subject's metadata (preserving our tooltip functionality even in 3D!).
+2. **Click the legend entries** to turn the two model surfaces on and off and compare them.
+3. Rotate so you are looking straight down the Age axis. Notice the largely empty gap between the young and older adults: in that region the model surface is *interpolating* across ages where in some cases we have no data at all.
+
+::: {.panel-tabset}
+## R (`plotly`)
+
+```{r}
+#| label: script03-r-plot3
+#| fig-width: 9
+#| fig-height: 7
+
+library(plotly)
+
+# 1. Keep one condition so that each subject contributes exactly one point
+#    (AVE_DATA was created in the first example and already has tooltip_text)
+FC_DATA <- AVE_DATA %>% 
+  filter(Condition == "Foam:Closed")
+
+# 2. Fit two linear models: additive vs. interaction
+mod_add <- lm(PathLength_Total ~ Age + Weight, data = FC_DATA)
+mod_int <- lm(PathLength_Total ~ Age * Weight, data = FC_DATA)
+
+# 3. Build a grid of Age x Weight values to predict over
+age_seq <- seq(min(FC_DATA$Age),    max(FC_DATA$Age),    length.out = 30)
+wt_seq  <- seq(min(FC_DATA$Weight), max(FC_DATA$Weight), length.out = 30)
+
+GRID <- expand.grid(Age = age_seq, Weight = wt_seq)   # Age varies fastest
+GRID$pred_add <- predict(mod_add, newdata = GRID)
+GRID$pred_int <- predict(mod_int, newdata = GRID)
+
+# plotly surfaces need a matrix of heights: one row per Weight value (y-axis),
+# one column per Age value (x-axis). byrow = TRUE because Age varies fastest.
+z_add <- matrix(GRID$pred_add, nrow = length(wt_seq), ncol = length(age_seq), byrow = TRUE)
+z_int <- matrix(GRID$pred_int, nrow = length(wt_seq), ncol = length(age_seq), byrow = TRUE)
+
+# 4. Single-color "colorscales" so each surface is one flat color
+gray_scale   <- list(c(0, 1), c("#999999", "#999999"))   # use hex codes: plotly does not know R color names
+purple_scale <- list(c(0, 1), c("#7B5EA7", "#7B5EA7"))
+
+# 5. Build the 3D figure: points first, then the two surfaces
+p_3d <- plot_ly(height = 600) %>%
+  add_markers(
+    data = FC_DATA,
+    x = ~Age, y = ~Weight, z = ~PathLength_Total,
+    color = ~AgeGroup,
+    colors = c("Young" = "#1E6654", "Old" = "#CC5500"),
+    marker = list(size = 5, opacity = 0.9,
+                  line = list(color = "black", width = 0.5)),
+    text = ~tooltip_text,                        # reuse tooltips from example 1
+    hovertemplate = "%{text}<extra></extra>"
+  ) %>%
+  add_surface(
+    x = age_seq, y = wt_seq, z = z_add,
+    name = "Additive model (Age + Weight)",
+    colorscale = gray_scale, showscale = FALSE, opacity = 0.45,
+    showlegend = TRUE,
+    hovertemplate = "Age: %{x:.0f}<br>Weight: %{y:.0f} kg<br>Predicted: %{z:.1f} cm<extra>Additive</extra>"
+  ) %>%
+  add_surface(
+    x = age_seq, y = wt_seq, z = z_int,
+    name = "Interaction model (Age * Weight)",
+    colorscale = purple_scale, showscale = FALSE, opacity = 0.45,
+    showlegend = TRUE,
+    visible = "legendonly",                      # hidden until clicked in legend
+    hovertemplate = "Age: %{x:.0f}<br>Weight: %{y:.0f} kg<br>Predicted: %{z:.1f} cm<extra>Interaction</extra>"
+  ) %>%
+  layout(
+    title = list(text = "<b>Postural Sway (Foam:Closed) by Age and Body Mass</b><br><sup>Drag to rotate; click legend entries to toggle model surfaces</sup>"),
+    scene = list(
+      xaxis = list(title = "Age (years)"),
+      yaxis = list(title = "Body Mass (kg)"),
+      zaxis = list(title = "Total Path Length (cm)"),
+      camera = list(eye = list(x = 1.6, y = -1.6, z = 0.8))   # starting viewpoint
+    ),
+    legend = list(orientation = "h", y = -0.05, x = 0.5, xanchor = "center"),
+    margin = list(t = 80)           # leave room for the two-line title
+  )
+
+p_3d
+```
+
+## Python (`plotly`)
+
+```{python}
+#| label: script03-py-plot3
+#| jupyter_compat: true
+#| fig-width: 9
+#| fig-height: 7
+
+import pandas as pd
+import numpy as np
+import plotly.express as px
+import plotly.graph_objects as go
+import statsmodels.formula.api as smf
+
+# 1. Keep one condition so that each subject contributes exactly one point
+#    (AVE_DATA was created in the first example)
+FC_DATA = AVE_DATA[AVE_DATA["Condition"] == "Foam:Closed"].copy()
+
+# 2. Fit two linear models: additive vs. interaction (same formulas as R's lm())
+mod_add = smf.ols("PathLength_Total ~ Age + Weight", data=FC_DATA).fit()
+mod_int = smf.ols("PathLength_Total ~ Age * Weight", data=FC_DATA).fit()
+
+# 3. Build a grid of Age x Weight values to predict over
+age_seq = np.linspace(FC_DATA["Age"].min(),    FC_DATA["Age"].max(),    30)
+wt_seq  = np.linspace(FC_DATA["Weight"].min(), FC_DATA["Weight"].max(), 30)
+
+# meshgrid returns 30 x 30 arrays: one row per Weight value, one column per Age value
+age_grid, wt_grid = np.meshgrid(age_seq, wt_seq)
+GRID = pd.DataFrame({"Age": age_grid.ravel(), "Weight": wt_grid.ravel()})
+
+# Predict, then reshape back into a 30 x 30 matrix of heights for the surface
+z_add = mod_add.predict(GRID).to_numpy().reshape(age_grid.shape)
+z_int = mod_int.predict(GRID).to_numpy().reshape(age_grid.shape)
+
+# 4. Build the 3D scatterplot of subjects
+fig3 = px.scatter_3d(
+    FC_DATA,
+    x="Age", y="Weight", z="PathLength_Total",
+    color="AgeGroup",
+    category_orders={"AgeGroup": ["Young", "Old"]},
+    color_discrete_map={"Young": "#1E6654", "Old": "#CC5500"},
+    custom_data=["Subject", "Age", "Gender", "PathLength_Total"],
+    title="<b>Postural Sway (Foam:Closed) by Age and Body Mass</b><br><sup>Drag to rotate; click legend entries to toggle model surfaces</sup>"
+)
+
+fig3 = fig3.update_traces(
+    marker=dict(size=5, opacity=0.9, line=dict(color="black", width=0.5)),
+    hovertemplate=(
+        "<b>Subject ID:</b> %{customdata[0]}<br>"
+        "<b>Age:</b> %{customdata[1]:.1f} years<br>"
+        "<b>Gender:</b> %{customdata[2]}<br>"
+        "<b>Sway (Path Length):</b> %{customdata[3]:.1f} cm<extra></extra>"
+    )
+)
+
+# 5. Add the two model surfaces (single-color colorscales, no colorbar)
+fig3 = fig3.add_trace(go.Surface(
+    x=age_seq, y=wt_seq, z=z_add,
+    name="Additive model (Age + Weight)",
+    colorscale=[[0, "#999999"], [1, "#999999"]], showscale=False, opacity=0.45,
+    showlegend=True,
+    hovertemplate="Age: %{x:.0f}<br>Weight: %{y:.0f} kg<br>Predicted: %{z:.1f} cm<extra>Additive</extra>"
+))
+
+fig3 = fig3.add_trace(go.Surface(
+    x=age_seq, y=wt_seq, z=z_int,
+    name="Interaction model (Age * Weight)",
+    colorscale=[[0, "#7B5EA7"], [1, "#7B5EA7"]], showscale=False, opacity=0.45,
+    showlegend=True,
+    visible="legendonly",                        # hidden until clicked in legend
+    hovertemplate="Age: %{x:.0f}<br>Weight: %{y:.0f} kg<br>Predicted: %{z:.1f} cm<extra>Interaction</extra>"
+))
+
+# 6. Axis titles, starting camera angle, and legend placement
+fig3 = fig3.update_layout(
+    template="plotly_white",
+    scene=dict(
+        xaxis_title="Age (years)",
+        yaxis_title="Body Mass (kg)",
+        zaxis_title="Total Path Length (cm)",
+        camera=dict(eye=dict(x=1.6, y=-1.6, z=0.8))   # starting viewpoint
+    ),
+    legend=dict(orientation="h", y=-0.05, x=0.5, xanchor="center", title=None),
+    height=600
+)
+
+fig3
+```
+:::
+
+---
+
+# Interactive 3D: Rotatable Bone Models
+
+As our final example, we will explore creating a 3D rotatable bone model. Anatomical models can be loaded and rotated with the same tools, making 3D data visualization skills very valuable to researchers and educators. 
+
+Here we will focus on bone geometry, but you can imagine the same principles/functionality applying to neuroimaging, protein folding, or any other kind of three dimensional structure. **Critically, the data underlying these 3D models are not trivial** and relative to highly portable tools like `ggplot2` in `R` or `matplotlib` in `Python`, the data types and visualization tools for each one will be much more specialized. Individual labs and researchers will probably focus on one type of data, so we emphasize the focus on bone modeling just as an example of the power `R` and `Python` as open source tools. 
+
+If you do not have 3D data in your open lab and would like more experience trying out some of the these tools, openly licensed bone geometry is easier to find than you might expect:
+
+| Source | What's there | Format | License |
+|---|---|---|---|
+| [OpenSim models](https://github.com/opensim-org/opensim-models) (`Geometry/` folder) | Every bone used in the OpenSim musculoskeletal models (pelvis, femur, tibia, foot, spine, arm…) | `.vtp` | Varies by model; Gait2392 is CC BY 3.0 |
+| [BodyParts3D](https://dbarchive.biosciencedbc.jp/en/bodyparts3d/download.html) | Whole-body anatomy (bones, muscles, organs) from one adult male, labeled with FMA terms | `.obj` | CC BY 4.0 (check the current license page) |
+| [NIH 3D](https://3d.nih.gov) | Community-contributed anatomical and medical models | `.stl`, `.obj` | Set per model |
+
+
+Before we jump into the visualizations, it is important to remember that (whether working with bones or brains) **a 3D model is just data.** For bones in particular - where we are often just looking a surface, we will build a **mesh**. You can think of the mesh like paper that we will wrap around the surface of the bone. Mathematically, a mesh consists of two tables:
+
+* a table of **vertices** (one row per point, with `x`, `y`, `z` columns), and
+* a table of **faces** (one row per triangle, with three columns `i`, `j`, `k` that give the row numbers of that triangle's three vertices).
+
+Once a mesh is loaded, it is drawn with the `mesh3d` trace type in `plotly`. Because the mesh is data, you can also put real measurements on top of it. For instance, we just show the 3D shapes of the bone below, but if our mesh is paper, you can also imagine that we might paint our mesh in different colors (mapped to a value on each vertex) to show things like contact stress on a joint surface, porosity, etc.
+
+For this example we use the **right femur, tibia, and fibula from the OpenSim Gait2392 model** (Delp et al., 1990; CC BY 3.0). A companion script in the GitHub repository `00_prepare_bone_models.py` converts the original `.vtp` files to `.stl` (a common format both languages can read), places the shank below the femur at full knee extension, and converts the units to centimeters. In the images below, you can zoom and rotate as before, hover over a bone to see its name, or click a legend entry to hide a bone (e.g., to see the condyles of the femur without the tibia in the way).
+
+::: {.panel-tabset}
+## R (`rgl` & `plotly`)
+
+```{r}
+#| label: script03-r-plot4
+#| fig-width: 7
+#| fig-height: 8
+
+options(rgl.useNULL = TRUE)   # we only use rgl to READ files, so never open an rgl window
+library(rgl)      # readSTL() and as.mesh3d() for reading mesh files
+library(plotly)
+
+# 1. Read each STL file. readSTL() returns a matrix with 3 rows per triangle.
+#    as.mesh3d() converts this into a vertex table ($vb) and face table ($it),
+#    merging duplicated vertices so the surface shades smoothly.
+femur  <- as.mesh3d(readSTL("./data/bones/femur_r.stl",  plot = FALSE))
+tibia  <- as.mesh3d(readSTL("./data/bones/tibia_r.stl",  plot = FALSE))
+fibula <- as.mesh3d(readSTL("./data/bones/fibula_r.stl", plot = FALSE))
+
+# Peek at the structure: vertices are stored in COLUMNS of $vb (rows = x, y, z, 1)
+# and triangles in COLUMNS of $it (rows = the 3 vertex numbers of each triangle)
+dim(femur$vb)
+dim(femur$it)
+
+# 2. Shared appearance settings for all bones
+#    (in R, a single mesh color is set with facecolor: one entry per triangle)
+bone_color <- "#E3DAC9"
+bone_light <- list(ambient = 0.6, diffuse = 0.7, specular = 0.2, roughness = 0.6)
+
+# 3. Build the figure, one mesh3d trace per bone.
+#    NOTE: plotly counts vertices from 0, but R counts from 1, so we subtract 1.
+p_bones <- plot_ly(height = 700) %>%
+  add_trace(
+    type = "mesh3d", name = "Femur",
+    x = femur$vb[1, ], y = femur$vb[2, ], z = femur$vb[3, ],
+    i = femur$it[1, ] - 1, j = femur$it[2, ] - 1, k = femur$it[3, ] - 1,
+    facecolor = rep(bone_color, ncol(femur$it)),   # one color per triangle
+    lighting = bone_light,
+    showlegend = TRUE, hovertemplate = "<b>Femur</b><extra></extra>"
+  ) %>%
+  add_trace(
+    type = "mesh3d", name = "Tibia",
+    x = tibia$vb[1, ], y = tibia$vb[2, ], z = tibia$vb[3, ],
+    i = tibia$it[1, ] - 1, j = tibia$it[2, ] - 1, k = tibia$it[3, ] - 1,
+    facecolor = rep(bone_color, ncol(tibia$it)),   # one color per triangle
+    lighting = bone_light,
+    showlegend = TRUE, hovertemplate = "<b>Tibia</b><extra></extra>"
+  ) %>%
+  add_trace(
+    type = "mesh3d", name = "Fibula",
+    x = fibula$vb[1, ], y = fibula$vb[2, ], z = fibula$vb[3, ],
+    i = fibula$it[1, ] - 1, j = fibula$it[2, ] - 1, k = fibula$it[3, ] - 1,
+    facecolor = rep(bone_color, ncol(fibula$it)),   # one color per triangle
+    lighting = bone_light,
+    showlegend = TRUE, hovertemplate = "<b>Fibula</b><extra></extra>"
+  ) %>%
+  layout(
+    title = list(text = "<b>Right Femur, Tibia, and Fibula (OpenSim Gait2392)</b><br><sup>Drag to rotate; click legend entries to hide a bone</sup>"),
+    scene = list(
+      aspectmode = "data",          # keep true proportions (do not stretch bones)
+      xaxis = list(title = "Medial-Lateral (cm)", nticks = 3),
+      yaxis = list(title = "Posterior-Anterior (cm)", nticks = 3),
+      zaxis = list(title = "Inferior-Superior (cm)"),
+      camera = list(eye = list(x = 2.0, y = 5.5, z = 0.5))   # anterolateral view
+    ),
+    legend = list(orientation = "h", y = -0.05, x = 0.5, xanchor = "center"),
+    margin = list(t = 80)           # leave room for the two-line title
+  )
+
+p_bones
+```
+
+## Python (`trimesh` & `plotly`)
+
+```{python}
+#| label: script03-py-plot4
+#| jupyter_compat: true
+#| fig-width: 7
+#| fig-height: 8
+
+import trimesh
+import plotly.graph_objects as go
+
+# 1. Read each STL file. trimesh gives us a vertex table (.vertices, n x 3)
+#    and a face table (.faces, n x 3) and merges duplicated vertices for us.
+femur  = trimesh.load("./data/bones/femur_r.stl")
+tibia  = trimesh.load("./data/bones/tibia_r.stl")
+fibula = trimesh.load("./data/bones/fibula_r.stl")
+
+# Peek at the structure: one ROW per vertex (x, y, z) and one ROW per triangle
+print(femur.vertices.shape, femur.faces.shape)
+
+# 2. Shared appearance settings for all bones
+bone_color = "#E3DAC9"
+bone_light = dict(ambient=0.6, diffuse=0.7, specular=0.2, roughness=0.6)
+
+# 3. Build the figure, one Mesh3d trace per bone.
+#    Python already counts from 0, so the face table can be used directly.
+fig4 = go.Figure()
+
+fig4 = fig4.add_trace(go.Mesh3d(
+    name="Femur",
+    x=femur.vertices[:, 0], y=femur.vertices[:, 1], z=femur.vertices[:, 2],
+    i=femur.faces[:, 0], j=femur.faces[:, 1], k=femur.faces[:, 2],
+    color=bone_color, lighting=bone_light,
+    showlegend=True, hovertemplate="<b>Femur</b><extra></extra>"
+))
+
+fig4 = fig4.add_trace(go.Mesh3d(
+    name="Tibia",
+    x=tibia.vertices[:, 0], y=tibia.vertices[:, 1], z=tibia.vertices[:, 2],
+    i=tibia.faces[:, 0], j=tibia.faces[:, 1], k=tibia.faces[:, 2],
+    color=bone_color, lighting=bone_light,
+    showlegend=True, hovertemplate="<b>Tibia</b><extra></extra>"
+))
+
+fig4 = fig4.add_trace(go.Mesh3d(
+    name="Fibula",
+    x=fibula.vertices[:, 0], y=fibula.vertices[:, 1], z=fibula.vertices[:, 2],
+    i=fibula.faces[:, 0], j=fibula.faces[:, 1], k=fibula.faces[:, 2],
+    color=bone_color, lighting=bone_light,
+    showlegend=True, hovertemplate="<b>Fibula</b><extra></extra>"
+))
+
+fig4 = fig4.update_layout(
+    title="<b>Right Femur, Tibia, and Fibula (OpenSim Gait2392)</b><br><sup>Drag to rotate; click legend entries to hide a bone</sup>",
+    template="plotly_white",
+    scene=dict(
+        aspectmode="data",          # keep true proportions (do not stretch bones)
+        xaxis=dict(title="Medial-Lateral (cm)", nticks=3),
+        yaxis=dict(title="Posterior-Anterior (cm)", nticks=3),
+        zaxis_title="Inferior-Superior (cm)",
+        camera=dict(eye=dict(x=2.0, y=5.5, z=0.5))   # anterolateral view
+    ),
+    legend=dict(orientation="h", y=-0.05, x=0.5, xanchor="center"),
+    height=700
+)
+
+fig4
+```
+:::
+
+::: {.callout-tip}
+## Going further
+* **Native R alternative:** `rgl` can draw the same meshes directly (`shade3d(femur, color = bone_color)`) and embed them in Quarto with `rglwidget()`.
+* **Larger or more detailed meshes:** in Python, `pyvista` reads almost any mesh format (`.vtp`, `.stl`, `.obj`, `.ply`) and handles high-resolution scans better than `plotly`. In R, `Rvcg::vcgImport()` does the same job.
+* **Mapping data onto anatomy:** `mesh3d` accepts an `intensity` argument (one value per vertex) plus a `colorscale`, so you can paint a measured quantity such as bone density or contact pressure onto the surface.
 :::
